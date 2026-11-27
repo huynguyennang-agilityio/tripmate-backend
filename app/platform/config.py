@@ -134,7 +134,10 @@ def parse_otlp_headers(value: str) -> dict[str, str]:
         key = key.strip()
         if not separator or not key or not key.isascii() or not key.isprintable() or " " in key:
             raise ValueError("must be key=value pairs separated by commas")
-        headers[key] = unquote(raw.strip())
+        decoded = unquote(raw.strip())
+        if any(not char.isprintable() for char in decoded):
+            raise ValueError("a value holds a control character")
+        headers[key] = decoded
     if not headers:
         raise ValueError("must be key=value pairs separated by commas")
     return headers

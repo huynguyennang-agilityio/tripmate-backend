@@ -285,13 +285,14 @@ class RequestIdMiddleware:
             if started:
                 # The response is on its way (a stream or a background task failed): nothing
                 # is left to answer, and re-raising would have the server log the message and
-                # the stack with no request ID. The error already went to Sentry and to the
-                # span on its way out; log the same line as below and end the response.
-                logger.error(
-                    "Unexpected error in request",
-                    request_id=request_id,
-                    error_type=type(error).__name__,
-                )
+                # the stack with no request ID. An unexpected error already went to Sentry and
+                # to the span on its way out; log the same line as below and end the response.
+                if not isinstance(error, AppError):
+                    logger.error(
+                        "Unexpected error in request",
+                        request_id=request_id,
+                        error_type=type(error).__name__,
+                    )
                 return
             if isinstance(error, AppError):
                 status, body = error.status, error_body(error, request_id)

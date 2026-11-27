@@ -23,7 +23,8 @@ import logging
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
+import traceback
+from collections.abc import Callable, Iterable, MutableMapping, Sequence
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -94,9 +95,14 @@ _NO_REQUEST_DATA: DataCollectionUserOptions = {
 _URL_ATTRIBUTES = ("http.url", "url.full", "http.target", "url.path", "http.path")
 _QUERY_ATTRIBUTES = ("url.query", "http.query")
 # Header capture (OTEL_INSTRUMENTATION_HTTP_CAPTURE_HEADERS_*) would put an Authorization token
-# in a span; no header is ever captured.
+# in a span. The instrumentor falls back to those environment variables when the header lists
+# it is given are empty, so the empty lists do not guarantee anything: this scrubber, which drops
+# every header attribute before a span leaves the process, does.
 _HEADER_ATTRIBUTE_PREFIXES = ("http.request.header.", "http.response.header.")
 # Libraries whose own INFO line logs a full request URL, query string included.
+_STANDARD_METHODS = frozenset(
+    {"GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"}
+)
 _QUIET_LOGGERS = ("httpx", "httpcore")
 
 _HANDLER_MARK = "_tripmate_stdout_json"
@@ -136,6 +142,37 @@ class _StdoutHandler(logging.StreamHandler):  # type: ignore[type-arg]
         return
 
 
+def _exc_info_tuple(value: Any) -> tuple[Any, Any, Any] | None:
+    if isinstance(value, BaseException):
+        return type(value), value, value.__traceback__
+    if isinstance(value, tuple) and len(value) == 3:
+        return value
+    if value:
+        found = sys.exc_info()
+        return found if found[0] is not None else None
+    return None
+
+
+def safe_exc_info(
+    logger: Any, method_name: str, event_dict: MutableMapping[str, Any]
+) -> MutableMapping[str, Any]:
+    """Replace `exc_info` with the exception's type and its frames, never its message.
+
+    The text of a database error quotes the values it rejected, so no log line renders
+    `str(exc)`; the frames (file, line, function) are enough to find the place.
+    """
+    exc_info = _exc_info_tuple(event_dict.pop("exc_info", None))
+    if exc_info is None:
+        return event_dict
+    exc_type, _, tb = exc_info
+    event_dict["exception_type"] = getattr(exc_type, "__name__", "Exception")
+    event_dict["exception_frames"] = [
+        {"file": frame.filename, "line": frame.lineno, "function": frame.name}
+        for frame in traceback.extract_tb(tb)
+    ]
+    return event_dict
+
+
 def _shared_processors() -> list[Any]:
     return [
         structlog.contextvars.merge_contextvars,
@@ -153,7 +190,7 @@ def configure_logging() -> None:
         structlog.configure(
             processors=[
                 *_shared_processors(),
-                structlog.processors.format_exc_info,
+                safe_exc_info,
                 structlog.processors.JSONRenderer(),
             ],
             logger_factory=_StdoutLoggerFactory(),
@@ -166,7 +203,7 @@ def configure_logging() -> None:
                 foreign_pre_chain=_shared_processors(),
                 processors=[
                     structlog.stdlib.ProcessorFormatter.remove_processors_meta,
-                    structlog.processors.format_exc_info,
+                    safe_exc_info,
                     structlog.processors.JSONRenderer(),
                 ],
             )
@@ -411,7 +448,7 @@ class Observability:
         if self._request_duration is None:
             return
         attributes: dict[str, str | int] = {
-            "http.request.method": method,
+            "http.request.method": method if method in _STANDARD_METHODS else "_OTHER",
             "http.response.status_code": status,
         }
         if route is not None:
@@ -421,7 +458,8 @@ class Observability:
     # -- traces --
 
     def instrument_app(self, app: FastAPI) -> None:
-        """Trace the app's requests. Call before the request ID middleware is added."""
+        """Trace the app's requests. The instrumentor wraps the whole app, so it is always the
+        outermost middleware, whenever this is called."""
         if self.tracer_provider is not None:
             FastAPIInstrumentor.instrument_app(
                 app,
@@ -469,9 +507,8 @@ class Observability:
     def record_late_error(self, error: BaseException, server_span: trace.Span) -> None:
         """Record an error raised after the response started as an `exception` event.
 
-        The instrumentation ends the SERVER span with the response, and a background task runs
-        after that, so the error goes on the span while it is open or else on a short child
-        span of it. The exporter drops the message and the stack of the event.
+        The SERVER span normally ends after the background tasks, so the error goes on the span
+        while it is open; if it has ended already, on a short child span of it. The exporter drops the message and the stack of the event.
         """
         if self.tracer_provider is None:
             return

@@ -56,11 +56,16 @@ def create_app(
         try:
             yield
         finally:
-            await redis.aclose()
-            # Flushes spans, metrics, and events while the engine can still answer the last
-            # reading of the outbox backlog.
-            await observability.shutdown()
-            await engine.dispose()
+            # Each close runs even when an earlier one fails.
+            try:
+                await redis.aclose()
+            finally:
+                try:
+                    # Flushes spans, metrics, and events while the engine can still answer the
+                    # last reading of the outbox backlog.
+                    await observability.shutdown()
+                finally:
+                    await engine.dispose()
 
     app = FastAPI(title="TripMate", version=settings.release_version, lifespan=lifespan)
     install_error_handlers(app)
