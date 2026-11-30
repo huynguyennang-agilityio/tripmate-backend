@@ -40,7 +40,7 @@ async def handler(session: object, event: object) -> None:
 
 
 @pytest.mark.asyncio
-async def test_sweep_loop_publishes_and_stops_when_told(engine, redis, broker, queue) -> None:
+async def test_F9_sweep_loop_publishes_and_stops_when_told(engine, redis, broker, queue) -> None:
     from app.platform.jobs import sweep_loop
 
     registry = Registry()
@@ -59,7 +59,7 @@ async def test_sweep_loop_publishes_and_stops_when_told(engine, redis, broker, q
 
 
 @pytest.mark.asyncio
-async def test_queue_state_reports_depth_and_age_of_oldest_job(
+async def test_F9_queue_state_reports_depth_and_age_of_oldest_job(
     engine, redis, broker, queue
 ) -> None:
     from app.platform.jobs import report_queue_state

@@ -41,7 +41,12 @@ async def _run_receiver(stop: asyncio.Event, broker: AsyncBroker) -> None:
     """The Taskiq worker; started again when Redis made it fail."""
     while not stop.is_set():
         try:
-            receiver = Receiver(broker, max_async_tasks=MAX_ASYNC_JOBS, propagate_exceptions=False)
+            receiver = Receiver(
+                broker,
+                max_async_tasks=MAX_ASYNC_JOBS,
+                propagate_exceptions=False,
+                run_startup=False,
+            )
             await receiver.listen(stop)
         except Exception as error:
             log.warning("The job worker stopped (%s); starting it again", type(error).__name__)
@@ -59,6 +64,8 @@ async def run(settings: Settings) -> None:
     stop = stop_on_signal()
     observability.start(engine, redis)
     wire_broker(broker, engine, registry, observability)
+    # Started once below; the receiver never starts it again (it is made again after a failure).
+    broker.is_worker_process = True
     try:
         await broker.startup()
         await asyncio.gather(
