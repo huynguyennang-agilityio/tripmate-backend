@@ -42,6 +42,27 @@ DueWorkQuery = Callable[..., Awaitable[object]]
 SessionHook = Callable[[uuid.UUID], Awaitable[bool]]
 
 
+# What a module may ask of a job or an event handler (`timeout`, `retries`): the platform
+# default applies to what it leaves out (`app/platform/jobs.py`: 60 s, 5 attempts in all).
+MAX_JOB_TIMEOUT_SECONDS = 300
+MAX_JOB_RETRIES = 10
+
+
+@dataclass(frozen=True)
+class JobOptions:
+    """Limits of one job or handler: seconds before it is cancelled and counted as failed, and
+    how many more times it is tried after a failure (`0`: it ends as failed)."""
+
+    timeout: float | None = None
+    retries: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.timeout is not None and not 0 < self.timeout <= MAX_JOB_TIMEOUT_SECONDS:
+            raise ValueError(f"timeout must be above 0 and at most {MAX_JOB_TIMEOUT_SECONDS} s")
+        if self.retries is not None and not 0 <= self.retries <= MAX_JOB_RETRIES:
+            raise ValueError(f"retries must be from 0 to {MAX_JOB_RETRIES}")
+
+
 @dataclass
 class Registry:
     """Everything the modules registered at start-up, in module name order."""
@@ -51,16 +72,37 @@ class Registry:
     # Event type (`<module>.<event>`) -> the handlers of other modules.
     event_handlers: dict[str, list[EventHandler]] = field(default_factory=dict)
     due_work: list[DueWorkQuery] = field(default_factory=list)
+    # The limits a module set for a job or a handler; absent: the platform default.
+    job_options: dict[Callable[..., Awaitable[object]], JobOptions] = field(default_factory=dict)
     # Codes of the form `<area>.<reason>` that the module can return.
     error_codes: set[str] = field(default_factory=set)
     # The one hook that tells the access check whether a session is active.
     session_hook: SessionHook | None = None
 
-    def add_job(self, job: Job) -> None:
+    def add_job(
+        self, job: Job, *, timeout: float | None = None, retries: int | None = None
+    ) -> None:
+        """Register a job. `timeout` (seconds) and `retries` override the platform default."""
+        self._set_options(job, timeout, retries)
         self.jobs.append(job)
 
-    def add_event_handler(self, event_type: str, handler: EventHandler) -> None:
+    def add_event_handler(
+        self,
+        event_type: str,
+        handler: EventHandler,
+        *,
+        timeout: float | None = None,
+        retries: int | None = None,
+    ) -> None:
+        """Register a handler of an event type. `timeout` and `retries` as for `add_job`."""
+        self._set_options(handler, timeout, retries)
         self.event_handlers.setdefault(event_type, []).append(handler)
+
+    def _set_options(
+        self, func: Callable[..., Awaitable[object]], timeout: float | None, retries: int | None
+    ) -> None:
+        if timeout is not None or retries is not None:
+            self.job_options[func] = JobOptions(timeout, retries)
 
     def add_due_work(self, query: DueWorkQuery) -> None:
         self.due_work.append(query)

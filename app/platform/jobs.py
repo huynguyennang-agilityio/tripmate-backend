@@ -41,7 +41,7 @@ from taskiq.middlewares.smart_retry_middleware import SmartRetryMiddleware
 from taskiq_redis import RedisStreamBroker
 
 from app.platform.logging import Observability
-from app.platform.modules import EventHandler, Job, Registry
+from app.platform.modules import EventHandler, Job, JobOptions, Registry
 
 QUEUE_NAME = "tripmate:jobs"
 # The one Taskiq task every handler job is a message of.
@@ -57,25 +57,30 @@ RETRY_SECONDS = 2.0
 PASS_TIMEOUT_SECONDS = 20.0
 # Events one publish pass takes; a full pass is followed by the next at once.
 PUBLISH_BATCH = 500
+# Reads of the outbox one pass makes at most (a read after a blocked trip was found).
+MAX_READS_PER_PASS = 20
 # Taskiq jobs that run at once in one worker.
 MAX_ASYNC_JOBS = 10
 # The consumer group of the stream; a new group reads the stream from its first entry.
 GROUP_NAME = "tripmate"
-# A job runs at most this long (a `timeout` label of every task); a timeout is a failure.
+# Defaults of a job or handler (a module may set its own, `Registry.add_job`): it runs at most this
+# long, and a timeout is a failure; a failed job is tried this many times in all, waiting 2, 4, 6,
+# and 8 s (plus up to 1 s of jitter) between the attempts.
 JOB_TIMEOUT_SECONDS = 60
-# A failed job is tried this many times in all, waiting `2 s x attempt` (at most 30 s, with jitter).
 JOB_ATTEMPTS = 5
-# An unacknowledged message idle this long (its worker died) goes to another consumer. Longer
-# than a job's timeout, so a running job is never taken over.
-IDLE_TIMEOUT_MS = 300_000
+# An unacknowledged message idle this long (its worker died) goes to another consumer. A live
+# worker reads only what it can start (`max_jobs` messages), so a message waits for at most one
+# job's run (`MAX_JOB_TIMEOUT_SECONDS`) before its own, and its own run, plus a retry delay of at
+# most 30 s, must also end first: twice the longest timeout plus the delay is below this.
+IDLE_TIMEOUT_MS = 900_000
 # SIGTERM waits this long for running jobs; the deploy's stop grace period must be longer.
 WORKER_STOP_WAIT_SECONDS = 20.0
 # Redis: seconds to connect, and to wait for an answer. The wait is longer than the stream
 # read's block (2 s), so a silent connection raises (the receiver restarts) instead of hanging.
 REDIS_CONNECT_TIMEOUT_SECONDS = 2
 REDIS_SOCKET_TIMEOUT_SECONDS = 10
-# Waiting entries one reading of the stream looks at.
-WAITING_LIMIT = 1000
+# Entries one Redis call reads when the scheduler lists what waits in the stream.
+PAGE = 1000
 # The daily cleanup: rows per DELETE, seconds one statement may run or wait for a lock, and the
 # whole run.
 CLEANUP_BATCH = 5000
@@ -141,17 +146,25 @@ class _BackoffRetryMiddleware(SmartRetryMiddleware):
         await kicker.kiq(*message.args, **message.kwargs)
 
 
-_JOB_LABELS: dict[str, Any] = {
-    "retry_on_error": True,
-    "max_retries": JOB_ATTEMPTS,
-    "timeout": JOB_TIMEOUT_SECONDS,
-}
+def _labels(options: JobOptions | None) -> dict[str, Any]:
+    """The Taskiq labels of a job: the module's limits, else the platform default."""
+    timeout = options.timeout if options and options.timeout is not None else JOB_TIMEOUT_SECONDS
+    retries = options.retries if options and options.retries is not None else JOB_ATTEMPTS - 1
+    # `max_retries` counts the attempts, the first one included.
+    return {"timeout": timeout, "retry_on_error": retries > 0, "max_retries": retries + 1}
 
 
 def create_broker(
-    redis_url: str, *, queue_name: str = QUEUE_NAME, idle_timeout_ms: int = IDLE_TIMEOUT_MS
+    redis_url: str,
+    *,
+    queue_name: str = QUEUE_NAME,
+    idle_timeout_ms: int = IDLE_TIMEOUT_MS,
+    max_jobs: int = MAX_ASYNC_JOBS,
 ) -> RedisStreamBroker:
     """The Taskiq broker on a Redis stream. It connects lazily; call `startup()` before kicking.
+
+    A worker reads `max_jobs` messages at a time (as many as it runs at once), so a message it
+    holds is never idle for long before its job starts.
 
     Its connections time out and keep alive, so a Redis that stops answering makes a call raise
     instead of hanging.
@@ -162,7 +175,8 @@ def create_broker(
         consumer_group_name=GROUP_NAME,
         consumer_id="0",
         idle_timeout=idle_timeout_ms,
-        max_connection_pool_size=MAX_ASYNC_JOBS + 10,
+        max_connection_pool_size=max_jobs + 10,
+        xread_count=max_jobs,
         socket_connect_timeout=REDIS_CONNECT_TIMEOUT_SECONDS,
         socket_timeout=REDIS_SOCKET_TIMEOUT_SECONDS,
         socket_keepalive=True,
@@ -177,7 +191,7 @@ def create_broker(
             max_delay_exponent=30,
         )
     )
-    broker.register_task(_handler_task(broker), task_name=HANDLER_TASK_NAME, **_JOB_LABELS)
+    broker.register_task(_handler_task(broker), task_name=HANDLER_TASK_NAME, **_labels(None))
     return broker
 
 
@@ -213,7 +227,7 @@ def wire_broker(
     _checked_handler_names(registry)
     broker.state["tripmate"] = _Wiring(engine, registry, observability)
     for job in registry.jobs:
-        _task_for(broker, job, traced=observability)
+        _task_for(broker, job, registry, traced=observability)
 
 
 def _handler_task(broker: AsyncBroker) -> Callable[..., Awaitable[None]]:
@@ -232,7 +246,13 @@ def _handler_task(broker: AsyncBroker) -> Callable[..., Awaitable[None]]:
     return run_handler_job
 
 
-def _task_for(broker: AsyncBroker, job: Job, *, traced: Observability | None = None) -> Any:
+def _task_for(
+    broker: AsyncBroker,
+    job: Job,
+    registry: Registry,
+    *,
+    traced: Observability | None = None,
+) -> Any:
     """The broker's task for `job`, registered when it is not yet."""
     name = job_name(job)
     found = broker.find_task(name)
@@ -253,14 +273,17 @@ def _task_for(broker: AsyncBroker, job: Job, *, traced: Observability | None = N
                 raise
 
     func: Callable[..., Awaitable[object]] = run_job
-    return broker.register_task(func, task_name=name, **_JOB_LABELS)
+    return broker.register_task(func, task_name=name, **_labels(registry.job_options.get(job)))
 
 
 # -- The outbox publisher ------------------------------------------------------------------
 
+# The events of a blocked trip (see `publish_outbox`) are left out in SQL, so they never fill a
+# batch: `after` is the last ID the pass has looked at.
 _WAITING_EVENTS = text(
     "SELECT id, trip_id, trip_seq, type, payload, created_at FROM outbox_events "
-    "WHERE published_at IS NULL ORDER BY id LIMIT :limit"
+    "WHERE published_at IS NULL AND id > :after AND trip_id <> ALL(CAST(:blocked AS uuid[])) "
+    "ORDER BY id LIMIT :limit"
 )
 _MARK_PUBLISHED = text(
     "UPDATE outbox_events SET published_at = clock_timestamp() "
@@ -319,7 +342,6 @@ async def _publish_pass(
         )
         if not locked:
             return 0  # another worker is publishing
-        rows = (await session.execute(_WAITING_EVENTS, {"limit": PUBLISH_BATCH})).mappings().all()
         done: list[int] = []
         blocked_trips: set[uuid.UUID] = set()
         try:
@@ -327,30 +349,54 @@ async def _publish_pass(
             # on it, so a slow pass is not rolled back and sent again.
             async with asyncio.timeout(PASS_TIMEOUT_SECONDS):
                 task = broker.find_task(HANDLER_TASK_NAME)
-                for row in rows:
-                    event = OutboxEvent(**row)
-                    if event.trip_id in blocked_trips:
-                        continue  # keep the order of the trip
-                    try:
-                        names = [
-                            handler_name(h) for h in registry.event_handlers.get(event.type, [])
-                        ]
-                        message = _message(event)
-                    except Exception as error:
-                        log.warning(
-                            "Event %s (%s) cannot be published (%s); its trip waits",
-                            event.id,
-                            event.type,
-                            type(error).__name__,
+                after = 0
+                # More than one read when a trip got blocked: the pass goes on past its rows
+                # until the batch is full or nothing waits.
+                for _ in range(MAX_READS_PER_PASS):
+                    limit = PUBLISH_BATCH - len(done)
+                    rows = (
+                        (
+                            await session.execute(
+                                _WAITING_EVENTS,
+                                {"after": after, "blocked": list(blocked_trips), "limit": limit},
+                            )
                         )
-                        blocked_trips.add(event.trip_id)
-                        continue
-                    for name in names:
-                        if task is None:
-                            raise RuntimeError("the handler task is not registered")
-                        await task.kiq(event_id=event.id, handler=name)
-                    await redis.publish(f"trip:{event.trip_id}", message)
-                    done.append(event.id)
+                        .mappings()
+                        .all()
+                    )
+                    for row in rows:
+                        event = OutboxEvent(**row)
+                        after = event.id
+                        if event.trip_id in blocked_trips:
+                            continue  # keep the order of the trip
+                        try:
+                            handlers = registry.event_handlers.get(event.type, [])
+                            names = [
+                                (handler_name(h), _labels(registry.job_options.get(h)))
+                                for h in handlers
+                            ]
+                            message = _message(event)
+                        except Exception as error:
+                            log.warning(
+                                "Event %s (%s) cannot be published (%s); its trip waits",
+                                event.id,
+                                event.type,
+                                type(error).__name__,
+                            )
+                            blocked_trips.add(event.trip_id)
+                            continue
+                        for name, options in names:
+                            if task is None:
+                                raise RuntimeError("the handler task is not registered")
+                            await (
+                                task.kicker()
+                                .with_labels(**options)
+                                .kiq(event_id=event.id, handler=name)
+                            )
+                        await redis.publish(f"trip:{event.trip_id}", message)
+                        done.append(event.id)
+                    if len(rows) < limit or len(done) >= PUBLISH_BATCH:
+                        break
         finally:
             if done:
                 await session.execute(_MARK_PUBLISHED, {"ids": done})
@@ -404,7 +450,6 @@ class QueueState:
 
     depth: int
     oldest_id: str | None  # the stream ID of the oldest waiting message
-    waiting: list[bytes]  # the data of the waiting messages seen (at most `WAITING_LIMIT`)
 
     def oldest_age_seconds(self, now: float) -> float:
         if self.oldest_id is None:
@@ -424,34 +469,39 @@ async def _entries(
     return [(_text(entry_id), fields[b"data"]) for entry_id, fields in raw or []]
 
 
-async def queue_state(redis: Redis, queue_name: str = QUEUE_NAME) -> QueueState:
-    """Read the stream: `XINFO GROUPS` and `XPENDING` of the group, and the entries after the
-    last one delivered. Without the group (nothing has read yet), every entry waits."""
-    last_delivered = "0-0"
-    pending_count = 0
-    pending_oldest: str | None = None
-    ids: list[str] = []
+async def _group(redis: Redis, queue_name: str) -> dict[str, Any] | None:
+    """`XINFO GROUPS` of our group; None when there is no stream or no group."""
     try:
         for group in await redis.xinfo_groups(queue_name):
             if _text(group["name"]) == GROUP_NAME:
-                last_delivered = _text(group["last-delivered-id"])
-                pending_count = int(group["pending"])
-        if pending_count:
-            summary = await redis.xpending(queue_name, GROUP_NAME)
-            pending_oldest = _text(summary["min"])
-            for entry in await redis.xpending_range(
-                queue_name, GROUP_NAME, min="-", max="+", count=WAITING_LIMIT
-            ):
-                ids.append(_text(entry["message_id"]))
+                return dict(group)
     except ResponseError:  # no stream yet
-        return QueueState(0, None, [])
-    waiting: list[bytes] = []
-    for entry_id in ids:
-        waiting += [data for _id, data in await _entries(redis, queue_name, entry_id, entry_id)]
-    undelivered = await _entries(redis, queue_name, f"({last_delivered}", "+", WAITING_LIMIT)
-    waiting += [data for _id, data in undelivered]
-    oldest = pending_oldest or (undelivered[0][0] if undelivered else None)
-    return QueueState(pending_count + len(undelivered), oldest, waiting)
+        return None
+    return None
+
+
+async def queue_state(redis: Redis, queue_name: str = QUEUE_NAME) -> QueueState:
+    """Read the stream with at most four Redis calls, whatever its size: `XINFO GROUPS` (the
+    pending count, the last ID delivered, and `lag`, the entries not yet delivered), `XPENDING`'s
+    summary (the oldest pending ID), the first entry not yet delivered, and `XLEN` when `lag` is
+    unknown (then the depth is the stream's length, an upper bound). Without the group, every
+    entry waits."""
+    group = await _group(redis, queue_name)
+    if group is None:
+        length = int(await redis.xlen(queue_name))
+        first = await _entries(redis, queue_name, "-", "+", 1) if length else []
+        return QueueState(length, first[0][0] if first else None)
+    pending = int(group["pending"])
+    lag = group.get("lag")
+    undelivered = int(lag) if lag is not None else int(await redis.xlen(queue_name))
+    oldest: str | None = None
+    if pending:
+        summary: Any = await redis.xpending(queue_name, GROUP_NAME)
+        oldest = _text(summary["min"]) if summary and summary["min"] else None
+    if oldest is None and undelivered:
+        first = await _entries(redis, queue_name, f"({_text(group['last-delivered-id'])}", "+", 1)
+        oldest = first[0][0] if first else None
+    return QueueState(pending + undelivered, oldest)
 
 
 async def requeue_stale(broker: AsyncBroker) -> int:
@@ -506,13 +556,47 @@ def _item_key(task_name: str, kwargs: dict[str, Any]) -> tuple[str, str]:
 
 
 async def _waiting_items(broker: AsyncBroker) -> set[tuple[str, str]]:
+    """The (task name, kwargs) of every message waiting in the stream: delivered and not
+    acknowledged (`XPENDING`, paged), and not yet delivered (`XRANGE` after the last delivered
+    ID, paged). Correct for any backlog; it costs a few Redis calls per `PAGE` messages, once a
+    tick, and holds one small key per waiting message in memory."""
     queue = cast("RedisStreamBroker", broker)
-    async with Redis(connection_pool=queue.connection_pool) as connection:
-        state = await queue_state(connection, queue.queue_name)
     items: set[tuple[str, str]] = set()
-    for data in state.waiting:
+
+    def add(data: bytes) -> None:
         message = json.loads(data)
         items.add(_item_key(message["task_name"], message["kwargs"]))
+
+    async with Redis(connection_pool=queue.connection_pool) as connection:
+        group = await _group(connection, queue.queue_name)
+        last_delivered = "0-0"
+        if group is not None:
+            last_delivered = _text(group["last-delivered-id"])
+            cursor = "-"
+            while int(group["pending"]):
+                page: Any = await connection.xpending_range(
+                    queue.queue_name, GROUP_NAME, min=cursor, max="+", count=PAGE
+                )
+                if not page:
+                    break
+                pipe = connection.pipeline(transaction=False)
+                for entry in page:
+                    entry_id = _text(entry["message_id"])
+                    pipe.xrange(queue.queue_name, entry_id, entry_id)
+                for found in await pipe.execute():
+                    for _id, fields in found:
+                        add(fields[b"data"])
+                if len(page) < PAGE:
+                    break
+                cursor = f"({_text(page[-1]['message_id'])}"
+        cursor = f"({last_delivered}"
+        while True:
+            entries = await _entries(connection, queue.queue_name, cursor, "+", PAGE)
+            for _id, data in entries:
+                add(data)
+            if len(entries) < PAGE:
+                break
+            cursor = f"({entries[-1][0]}"
     return items
 
 
@@ -541,7 +625,7 @@ async def scheduler_tick(
                         key = _item_key(job_name(item.job), item.kwargs)
                         if key in waiting:
                             continue
-                        await _task_for(broker, item.job).kiq(**item.kwargs)
+                        await _task_for(broker, item.job, registry).kiq(**item.kwargs)
                         waiting.add(key)
                         enqueued += 1
             except Exception as error:
