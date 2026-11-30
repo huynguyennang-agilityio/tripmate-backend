@@ -50,6 +50,11 @@ What the tests need from the code, and nothing more, card by card:
   version 3.3, sections 2.6 (with its row "Settings"), 2.7, 4.1, and the
   three F10 decisions in 5.1 (cases F10-1 to F10-6), in the section
   "F10: Observability".
+- F9 Worker, scheduler, and cleanup: from the EPIC-11 spec, section
+  2.5, architecture.md, sections 5.2 and 10, data-model.md, sections
+  6.2 and 6.3, and api-design.md, section 5.1 (the `event` message)
+  (cases F9-1 to F9-10), in the section "F9: Worker, scheduler, and
+  cleanup".
 
 ## Running the tests
 
@@ -1825,3 +1830,160 @@ Pushed with the OpenTelemetry metrics exporter to the collector of
 | F10-5 | Sentry and the collector on local sockets that never answer | The error route `500` and the health check `200`, each within 5 s; both sockets were connected to |
 | F10-5 | The same, then the app's lifespan ends | It ends within 15 s; a 50 ms ticker never waits 1 s or more meanwhile; both sockets were connected to |
 | F10-6 | Two unpublished and one published outbox rows, `GET /v1/health` and the error route once each, an in-memory metric reader | `http.server.request.duration` has a point for `/v1/health` with status `200` and one for the error route with status `500`, each `count` ≥ 1 and `sum` > 0; `tripmate.queue.depth` and `tripmate.job.age` read `0`; `tripmate.outbox.waiting` reads `2` |
+
+## F9: Worker, scheduler, and cleanup
+
+The tests are in `tests/integration/platform/`: `test_F9_outbox_publisher.py`
+(F9-1 to F9-4), `test_F9_event_handlers.py` (F9-5, F9-6),
+`test_F9_scheduler.py` (F9-7, F9-8), and `test_F9_cleanup.py` (F9-9,
+F9-10), with their helpers and fixtures in `f9_support.py`. They run
+against the real PostgreSQL and Redis of `TEST_DATABASE_URL` and
+`TEST_REDIS_URL`, bring the database to the head migration once per file
+(as in F8), and fail, never skip, without them.
+
+The tests never start the worker or the scheduler process. They call the
+background work as awaitable functions, one pass at a time, and pass what
+a process would build at start-up: an engine, the Redis client, the Taskiq
+broker, and a `Registry` (`app.platform.modules`) they fill themselves
+with `add_event_handler`, `add_job`, and `add_due_work`. How the
+processes loop (a pass a few seconds after each commit and a sweep every
+few seconds, a tick every minute, a cleanup every day) is the code's.
+
+### F9: What the tests import
+
+```python
+from app.platform.jobs import (
+    QUEUE_NAME,              # str: the Redis stream of the Taskiq queue
+    SCHEDULER_TICK_SECONDS,  # int: 60
+    DueJob,
+    cleanup,
+    create_broker,
+    publish_outbox,
+    run_event_handler,
+    scheduler_tick,
+)
+from app.platform.redis_client import create_redis  # as on main
+
+broker = create_broker(redis_url)  # a taskiq_redis.RedisStreamBroker on QUEUE_NAME
+await broker.startup()             # the tests start it and shut it down
+
+published: int = await publish_outbox(engine, redis, broker, registry)
+await run_event_handler(engine, registry, event_id=event_id, handler=handler)
+enqueued: int = await scheduler_tick(engine, broker, registry)
+await cleanup(engine)
+```
+
+- `engine` is an SQLAlchemy `AsyncEngine` on `TEST_DATABASE_URL` (the
+  tests' own, with no pool); `redis` is `create_redis(url)`; `broker` is
+  `create_broker(url)`; `registry` a `Registry`. The functions open their
+  own sessions and commit them; they never close the engine, the client,
+  or the broker.
+- Jobs go through Taskiq on Redis: `create_broker` gives a
+  `taskiq_redis.RedisStreamBroker` whose queue is the Redis stream
+  `QUEUE_NAME` (a consumer group reads it and acknowledges each message),
+  with Taskiq's JSON formatter. The tests see what was enqueued by reading
+  that stream (`XRANGE QUEUE_NAME - +`, oldest first) and decoding each
+  entry's `data` field (the field `RedisStreamBroker.kick` writes) with
+  `taskiq.TaskiqMessage.model_validate_json`; they delete the stream key
+  before and after each test. Every job the functions below enqueue goes
+  to that stream (product owner's decision on review finding R1-1 of
+  PR #39, replacing the list queue, which lost a job when the worker died).
+- A job is acknowledged only after it finished, so a job whose worker dies
+  or is redeployed is delivered again. A failed handler job is retried
+  with backoff. The exact retry count and backoff are the code's choice;
+  the tests do not check them.
+- Each call returns within 30 seconds, also when Redis does not answer.
+
+### F9: The outbox publisher
+
+- One call of `publish_outbox` is one pass: it publishes every event of
+  `outbox_events` whose `published_at` is empty, in `id` order across
+  all trips, sets `published_at`, and returns how many it published. A
+  pass that finds nothing returns `0` and publishes nothing; an event is
+  never published twice.
+- The trip's channel is the Redis pub/sub channel `trip:<trip_id>`, the
+  trip ID as a lowercase UUID with hyphens (`str(uuid)`).
+- The message is the `event` message of api-design.md, section 5.1, as
+  JSON text, so the gateway can send it on as it is:
+
+  ```json
+  {"type": "event", "tripId": "<trip_id>", "seq": 1, "event": "expense.changed",
+   "id": "<payload id>", "version": 3, "at": "2026-11-30T10:00:00.123456+00:00"}
+  ```
+
+  `seq` is the row's `trip_seq`, `event` its `type`, `id` and `version`
+  are the payload's `id` and `version`, and `at` is the row's
+  `created_at` in ISO 8601 with its offset (`datetime.fromisoformat`
+  reads it; the tests allow 1 ms of rounding).
+- Redis does not answer (F9-4: the client and the broker on a closed
+  local port): the pass may raise or return `0`, and it leaves
+  `published_at` empty. The next pass with Redis answering publishes the
+  event.
+- For each event it publishes, the pass enqueues one job for each
+  handler registered for the event's `type` (`registry.event_handlers`),
+  and none for the handlers of other types. Every handler's job is a
+  message of the same Taskiq task with no `args` and exactly the
+  `kwargs` `{"event_id": <outbox_events.id>, "handler": "<name>"}`, where
+  the name is `f"{handler.__module__}.{handler.__qualname__}"`.
+
+### F9: Event handlers as jobs
+
+- `run_event_handler(engine, registry, event_id=..., handler=...)` runs
+  one handler's job, as the worker does for the message; the tests call
+  it with the `kwargs` of a message they read from the queue.
+- It loads the event and calls the handler found in `registry` by its
+  name as `await handler(session, event)`: `session` is an
+  `AsyncSession` in a transaction the platform commits after the handler
+  returns (the handler never commits); `event` has the attributes `id`,
+  `trip_id`, `trip_seq`, `type`, `payload` (a dict), and `created_at`.
+- The platform does not dedupe handler jobs and keeps no record of
+  handled jobs (no table): each handler is idempotent itself and
+  re-checks the database before acting (architecture.md, section 10;
+  product owner's decision on F9-6). Running the same job again calls
+  the handler again, with the same event: the same `id`, `trip_id`,
+  `trip_seq`, `type`, and `payload`.
+- F9-6's probe handler writes its row only when no row for the event's
+  `id` exists. The job run twice leaves exactly one row, and the handler
+  was given the same event both times.
+
+### F9: The scheduler
+
+- A due-work query, registered with `registry.add_due_work(query)`, is
+  `async def query(session: AsyncSession) -> list[DueJob]`. It reads
+  PostgreSQL in the session the scheduler gives it.
+- `DueJob(job=<a job the module registered with add_job>, kwargs={...})`:
+  a dataclass of what to enqueue, with keyword arguments that are JSON.
+- One call of `scheduler_tick` is one tick: it runs each registered
+  due-work query and enqueues one message per `DueJob`, with the job's
+  task name, `f"{job.__module__}:{job.__name__}"` (Taskiq's default), no
+  `args`, and the `DueJob`'s `kwargs`. It returns how many it enqueued.
+- The scheduler keeps no timers or state of its own: a tick in a new
+  broker and a new `Registry` (a restarted scheduler, F9-8) enqueues the
+  work that came due while it was stopped.
+- `SCHEDULER_TICK_SECONDS` is `60`: the scheduler process runs a tick
+  every minute.
+
+### F9: Cleanup
+
+- `cleanup(engine)` runs the daily cleanup once (data-model.md, sections
+  6.2 and 6.3). The age of a row is its `created_at`.
+- It deletes the rows of `idempotency_keys` older than 24 hours and
+  keeps the younger ones; it deletes the rows of `outbox_events` that are
+  published and older than 7 days, and keeps every unpublished row,
+  however old.
+- The tests write the rows themselves, through a connection of their
+  own, with the columns of F7 and F8 (`created_at` and `completed_at` or
+  `published_at` set in the past).
+
+| Case | Given | Expected |
+|------|-------|----------|
+| F9-1 | One committed event; a subscriber on `trip:<trip_id>` | The pass returns `1`; one message on the channel with the fields above; `published_at` set |
+| F9-2 | Three events of two trips, interleaved (`a-1`, `b-1`, `a-2`); a subscriber on `trip:*` | The pass returns `3`; the messages arrive in `id` order, each on its trip's channel with its `seq` |
+| F9-3 | A second pass after publishing two events; then one new event | The second pass returns `0` and publishes nothing, the rows keep their `published_at`; the next pass publishes only the new one (`seq` `3`) |
+| F9-4 | A pass with Redis on a closed port | It raises or returns `0`; `published_at` stays empty; the next pass publishes the event |
+| F9-5 | An event of a type with two handlers, and a third handler of another type | Two messages in the queue, one per handler, with the event's `id`; nothing runs yet; a pass with nothing new enqueues nothing; each job runs its own handler |
+| F9-6 | The job of a handler that re-checks the database, run twice for one event | Exactly one row; the handler was given the same event (`id`, `trip_id`, `trip_seq`, `type`, `payload`) both times |
+| F9-7 | A due-work query with one due row and one row due tomorrow | `SCHEDULER_TICK_SECONDS == 60`; nothing in the queue before the tick; the tick returns `1` and enqueues the due item only |
+| F9-8 | A tick while nothing is due; the row comes due; a new broker and registry tick | The first tick enqueues nothing; the tick after the restart enqueues the item |
+| F9-9 | Idempotency keys of 25 and 23 hours | Cleanup deletes the first and keeps the second |
+| F9-10 | A published outbox row of 8 days and an unpublished one of 8 days | Cleanup deletes the first and keeps the second |

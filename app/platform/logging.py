@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 from collections.abc import Callable, Iterable, MutableMapping, Sequence
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
@@ -411,8 +412,8 @@ class Observability:
     ) -> None:
         self.release = settings.release_version
         # What the gauges read. F9 feeds the queue values through `set_queue_state`.
-        self._queue_depth = 0
-        self._job_age_seconds = 0.0
+        self._queue_depth: int | None = 0
+        self._job_age_seconds: float | None = 0.0
         self._engine: AsyncEngine | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         endpoint = settings.otel_exporter_otlp_endpoint
@@ -421,7 +422,12 @@ class Observability:
             headers = parse_otlp_headers(settings.otel_exporter_otlp_headers.get_secret_value())
         base = endpoint.rstrip("/") if endpoint is not None else None
         resource = Resource.create(
-            {"service.name": SERVICE_NAME, "service.version": settings.release_version}
+            {
+                "service.name": SERVICE_NAME,
+                "service.version": settings.release_version,
+                # One series per process: the API, worker, and scheduler gauges never merge.
+                "service.instance.id": str(uuid.uuid4()),
+            }
         )
 
         self.tracer_provider: TracerProvider | None = None
@@ -507,15 +513,28 @@ class Observability:
         )
 
     def set_queue_state(self, depth: int, oldest_job_age_seconds: float) -> None:
-        """For the queue (card F9): the jobs waiting and the age of the oldest."""
+        """Fed by the worker and the scheduler (card F9): the jobs waiting and the age of the
+        oldest."""
         self._queue_depth = depth
         self._job_age_seconds = oldest_job_age_seconds
 
+    def clear_queue_state(self) -> None:
+        """The queue cannot be read: the gauges report nothing, so the series has a gap."""
+        self._queue_depth = None
+        self._job_age_seconds = None
+
+    def span(self, name: str) -> contextlib.AbstractContextManager[Any]:
+        """A span for the worker and the scheduler (a no-op without a tracer provider)."""
+        if self.tracer_provider is None:
+            return contextlib.nullcontext()
+        tracer = self.tracer_provider.get_tracer(SERVICE_NAME, self.release)
+        return tracer.start_as_current_span(name, kind=trace.SpanKind.INTERNAL)
+
     def _observe_queue_depth(self, options: CallbackOptions) -> Iterable[Observation]:
-        return [Observation(self._queue_depth)]
+        return [] if self._queue_depth is None else [Observation(self._queue_depth)]
 
     def _observe_job_age(self, options: CallbackOptions) -> Iterable[Observation]:
-        return [Observation(self._job_age_seconds)]
+        return [] if self._job_age_seconds is None else [Observation(self._job_age_seconds)]
 
     def _observe_outbox_waiting(self, options: CallbackOptions) -> Iterable[Observation]:
         """Rows of `outbox_events` not published yet; read on the app's loop, not here."""
