@@ -30,6 +30,7 @@ dependencies = [
     "pyjwt[crypto]",
     "argon2-cffi",
     "opentelemetry-instrumentation-httpx>=0.66b2",
+    "httpx",
 ]
 
 [dependency-groups]
@@ -41,7 +42,6 @@ dev = [
     "pytest-asyncio",
     "hypothesis",
     "schemathesis",
-    "httpx",
     "mutmut",
     "pip-audit",
 ]

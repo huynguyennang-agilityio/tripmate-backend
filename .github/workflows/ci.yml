@@ -411,6 +411,12 @@ jobs:
           persist-credentials: false
       - name: Build the image (no push)
         run: docker build --tag tripmate-backend:ci .
+      - name: Import every entry point inside the image
+        # `uv sync --no-dev` leaves the dev group out: a dependency that is only there makes
+        # every process crash at start-up. Importing starts nothing and needs no setting.
+        run: >-
+          docker run --rm tripmate-backend:ci
+          python -c "import app.main, app.worker, app.scheduler, app.seed, app.all_in_one"
 
   e2e-smoke:
     name: e2e-smoke
