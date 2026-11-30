@@ -14,9 +14,11 @@
 # RELEASE_VERSION (default `local`) is what GET /v1/health returns.
 name: tripmate
 
+# Only `migrate` builds the image. Compose builds every service that has a `build` before it
+# creates a container, so the image is there for the others, which never pull or build it.
 x-backend: &backend
-  build: .
   image: tripmate-backend:local
+  pull_policy: never
   environment: &backend-environment
     DATABASE_URL: postgresql+asyncpg://tripmate@postgres:5432/tripmate
     REDIS_URL: redis://redis:6379/0
@@ -53,6 +55,7 @@ services:
 
   migrate:
     <<: *backend
+    build: .
     command: ["python", "-m", "alembic", "upgrade", "head"]
     restart: "no"
     depends_on:

@@ -47,10 +47,16 @@ class Base(DeclarativeBase):
     metadata = MetaData(naming_convention=NAMING_CONVENTION)
 
 
-def create_engine(database_url: str) -> AsyncEngine:
-    """An engine for the app. It connects lazily, so the app starts when PostgreSQL is down."""
+def create_engine(database_url: str, *, pool_size: int = 5, max_overflow: int = 10) -> AsyncEngine:
+    """An engine for the app. It connects lazily, so the app starts when PostgreSQL is down.
+
+    `pool_size` and `max_overflow` are the settings `DATABASE_POOL_SIZE` and
+    `DATABASE_MAX_OVERFLOW`: each process has its own pool.
+    """
     return create_async_engine(
         database_url,
+        pool_size=pool_size,
+        max_overflow=max_overflow,
         pool_pre_ping=True,
         hide_parameters=True,
         connect_args={"timeout": CONNECT_TIMEOUT_SECONDS},

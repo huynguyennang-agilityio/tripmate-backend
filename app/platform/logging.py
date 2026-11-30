@@ -110,7 +110,22 @@ _QUIET_LOGGERS = ("httpx", "httpcore")
 # Bucket upper bounds of `http.server.request.duration`, in seconds (the OpenTelemetry semantic
 # convention's advice). Without them the SDK uses bounds sized for milliseconds (0, 5, 10, ...),
 # and a P95 computed from the buckets of a metric in seconds reads about 4.75 s at any traffic.
-REQUEST_DURATION_BUCKETS = [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10]
+REQUEST_DURATION_BUCKETS = [
+    0.005,
+    0.01,
+    0.025,
+    0.05,
+    0.075,
+    0.1,
+    0.25,
+    0.5,
+    0.75,
+    1,
+    2.5,
+    5,
+    7.5,
+    10,
+]
 
 _HANDLER_MARK = "_tripmate_stdout_json"
 _configure_lock = threading.Lock()
@@ -173,6 +188,16 @@ def _database_summary(error: BaseException, chain: list[BaseException]) -> str:
                 parts.append(f"{name}={value}")
                 break
     return " ".join(parts)
+
+
+def describe_error(error: BaseException) -> str:
+    """What may be logged about an exception: its type, and for a database error the SQLSTATE and
+    the constraint, table, and column names. Never a message: it can quote a rejected value."""
+    chain = _linked_errors(error)
+    database = [e for e in chain if _is_database_error(e)]
+    if not database:
+        return type(error).__name__
+    return _database_summary(database[0], chain)
 
 
 def _database_texts(chain: list[BaseException]) -> list[str]:

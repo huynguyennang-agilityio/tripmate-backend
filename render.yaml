@@ -31,11 +31,22 @@ services:
       - key: DATABASE_URL
         # The Supabase session pooler, postgresql+asyncpg://... (never the transaction pooler).
         sync: false
+      - key: APP_ENV
+        # `production` makes SENTRY_DSN, the two OTEL_* settings, and ACCESS_TOKEN_PUBLIC_KEYS
+        # required: the app stops at start-up, naming the one that is missing (spec 2.7).
+        value: production
+      # Supabase's free session pooler allows about 15 clients and the three processes each have
+      # their own pool: 3 + 2 overflow is at most 5 each, 15 in all.
+      - key: DATABASE_POOL_SIZE
+        value: "3"
+      - key: DATABASE_MAX_OVERFLOW
+        value: "2"
       - key: REDIS_URL
         fromService:
           type: keyvalue
           name: tripmate-redis
           property: connectionString
+      # The four below are required by APP_ENV=production; the product owner sets each on Render.
       - key: ACCESS_TOKEN_PUBLIC_KEYS
         sync: false
       - key: SENTRY_DSN

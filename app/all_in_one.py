@@ -18,7 +18,6 @@ It reads no setting itself; each process checks its own.
 
 from __future__ import annotations
 
-import os
 import signal
 import subprocess
 import sys
@@ -32,7 +31,7 @@ COMMANDS: dict[str, tuple[str, ...]] = {
 }
 # Seconds the processes get to end after SIGTERM, before they are killed. Render's
 # `maxShutdownDelaySeconds` (60) is longer, so the launcher is the one that gives up first.
-STOP_GRACE_SECONDS = float(os.environ.get("ALL_IN_ONE_STOP_GRACE_SECONDS", "50"))
+STOP_GRACE_SECONDS = 50.0
 POLL_SECONDS = 0.2
 
 

@@ -10,10 +10,10 @@ Supabase, never committed.
 
 The four alerts of spec 2.6 are in `ops/grafana/alerts.yaml`: P95 latency over 500 ms, error rate
 over 5 percent, the oldest waiting job older than 5 minutes, and the outbox not draining for 10
-minutes.
+minutes. Each fires at the end of its window (error rate, job age, and outbox have no extra wait).
 
 1. Make sure the backend pushes metrics: `OTEL_EXPORTER_OTLP_ENDPOINT` and
-   `OTEL_EXPORTER_OTLP_HEADERS` are set on Render.
+   `OTEL_EXPORTER_OTLP_HEADERS` are set on Render (`APP_ENV=production` requires both).
 2. In Grafana Cloud, open Explore on the Prometheus data source and check that
    `http_server_request_duration_seconds_count`, `tripmate_job_age_seconds`, and
    `tripmate_outbox_waiting` exist. If a name differs, edit `expr` in the file.
@@ -31,17 +31,32 @@ minutes.
 1. In Supabase (project in Singapore), Connect > Session pooler: copy the connection string (host
    `...pooler.supabase.com`, port **5432**, user `postgres.<project ref>`). Do not use the
    direct connection (IPv6 only) or the transaction pooler (port 6543).
-2. Change its scheme to `postgresql+asyncpg://` and keep the password in it.
+2. Change its scheme to `postgresql+asyncpg://`, keep the password in it, and add `?ssl=require`
+   at the end. `ssl=require` is asyncpg's spelling through SQLAlchemy. libpq's `sslmode=require`
+   is not: SQLAlchemy hands it to asyncpg as it is and asyncpg rejects it. The app's settings
+   check (`app/platform/config.py`) rewrites `sslmode` to `ssl` for you, but write `ssl` so the
+   address means the same everywhere. Without it asyncpg's default is `prefer`, which falls back
+   to plaintext when TLS fails, and the address carries the password and the data.
+   (`pg_dump`, below, is libpq: there the address takes `?sslmode=require`.)
 3. On Render, service `tripmate-backend`, Environment: set `DATABASE_URL` to it. The blueprint
    declares it with `sync: false`, so Render asks for it when the blueprint is created and never
    stores it in the repository.
-4. Also set `ACCESS_TOKEN_PUBLIC_KEYS`, and `SENTRY_DSN` and the two `OTEL_*` settings when
-   you use them.
+4. `render.yaml` sets `APP_ENV=production`, so the app refuses to start unless these four are also
+   set (each is declared with `sync: false`): `ACCESS_TOKEN_PUBLIC_KEYS`, `SENTRY_DSN`,
+   `OTEL_EXPORTER_OTLP_ENDPOINT`, and `OTEL_EXPORTER_OTLP_HEADERS`. A missing one stops
+   start-up, and the deploy's log names it (never its value). The Render service stays on the
+   previous instance until the new one is healthy.
+5. Connections: the API, the worker, and the scheduler each have their own pool, and the free
+   session pooler allows about 15 clients. `render.yaml` sets `DATABASE_POOL_SIZE=3` and
+   `DATABASE_MAX_OVERFLOW=2` (at most 5 per process, 15 in all). During a deploy the old and the
+   new instance are connected at once: if `max clients reached` or `MaxClientsInSessionMode`
+   shows in the logs, lower the two settings on Render (for example 2 and 1). In the Supabase
+   dashboard (Database > Connection pooling) check the pool size of the project.
 
 ## Deploy a release (F11-2, F11-3, F11-6)
 
-1. Tag the commit on `main` with a tag that starts with `v` (for example `v0.1.0`) and push the
-   tag. The workflow `Release image` publishes `ghcr.io/huynguyennang-agilityio/tripmate-backend`
+1. Tag the commit on `main` with a tag `v<major>.<minor>.<patch>` (for example `v0.1.0`) and push
+   the tag (any other tag does not trigger the workflow). The workflow `Release image` publishes `ghcr.io/huynguyennang-agilityio/tripmate-backend`
    with the tags `v0.1.0` and the commit's SHA. Check the package page lists both (F11-2).
    The first time, make the package public (Package settings > Change visibility), as EPIC-11
    spec section 2.8 decides; Render then pulls it with no registry credentials.

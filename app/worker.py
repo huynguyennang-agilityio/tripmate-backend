@@ -64,7 +64,11 @@ async def _run_receiver(stop: asyncio.Event, broker: AsyncBroker) -> None:
 async def run(settings: Settings) -> None:
     configure_logging()
     registry = scan_modules()
-    engine = create_engine(settings.database_url.get_secret_value())
+    engine = create_engine(
+        settings.database_url.get_secret_value(),
+        pool_size=settings.database_pool_size,
+        max_overflow=settings.database_max_overflow,
+    )
     redis = create_redis(settings.redis_url.get_secret_value())
     broker = create_broker(settings.redis_url.get_secret_value())
     observability = Observability(settings)

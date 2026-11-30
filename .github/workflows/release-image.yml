@@ -1,13 +1,14 @@
 # Publishes the backend image to GitHub Container Registry for every release tag (EPIC-11 spec,
-# section 2.8, case F11-2). The release tag format is not fixed in the docs for the backend, so
-# any tag that starts with `v` counts (for example `v0.1.0`). The image is tagged with the git
-# tag and with the commit's SHA, and its RELEASE_VERSION is the git tag. The only credential is
-# the run's own GITHUB_TOKEN; no third-party action runs here.
+# section 2.8, case F11-2). A release tag is `v<major>.<minor>.<patch>` (spec 3.10, for example
+# `v0.1.0`): the trigger takes only that form and the first step checks it again. The image is
+# tagged with the git tag and with the commit's SHA, and its RELEASE_VERSION is the git tag. The
+# only credential is the run's own GITHUB_TOKEN, which only the push step sees; no third-party
+# action runs here.
 name: Release image
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
 
 permissions:
   contents: read
@@ -23,13 +24,18 @@ jobs:
     env:
       TAG_NAME: ${{ github.ref_name }}
       COMMIT_SHA: ${{ github.sha }}
-      ACTOR: ${{ github.actor }}
-      TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
+      - name: Check the tag
+        # The trigger's pattern is a glob: this is the exact check (and a safe place to stop).
+        run: |
+          [[ "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a release tag"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build, tag, and push
+        env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin

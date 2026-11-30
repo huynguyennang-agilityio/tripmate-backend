@@ -75,11 +75,11 @@ every push to `main`. Each job is a check that is required on `main`
 | `migrations` | exactly one Alembic head, `alembic upgrade head`, `alembic check` |
 | `audit` | `pip-audit` on the locked dependencies |
 | `secrets` | gitleaks over the commits of the change and the checked-out files |
-| `image` | `docker build` of the `Dockerfile`, no push |
+| `image` | `docker build` of the `Dockerfile`, no push, then imports `app.main`, `app.worker`, `app.scheduler`, `app.seed`, and `app.all_in_one` inside the built image |
 | `e2e-smoke` | `docker compose up --build --wait`, then `pytest tests/e2e`; `docker compose logs` when it fails |
 
-`.github/workflows/release-image.yml` runs on every pushed tag that starts with `v` (a backend
-release tag is `v<major>.<minor>.<patch>`, from `v0.1.0`; EPIC-11 spec, section 2.8) and publishes the image to `ghcr.io/<owner>/tripmate-backend`
+`.github/workflows/release-image.yml` runs on every pushed tag of the form `v<major>.<minor>.<patch>` (from `v0.1.0`; EPIC-11 spec,
+sections 2.8 and 3.10; its first step checks the tag with a regular expression) and publishes the image to `ghcr.io/<owner>/tripmate-backend`
 with the git tag and the commit SHA as tags, using the run's `GITHUB_TOKEN`
 (`packages: write`) and no other secret. The image's `RELEASE_VERSION` is the tag.
 
@@ -271,9 +271,18 @@ never reads a `.env` file. `.env.example` lists every setting with no
 value. An error names the setting and never prints its value. Add a new
 setting to `app/platform/config.py` and `.env.example` together.
 
-`SENTRY_DSN`, `OTEL_EXPORTER_OTLP_ENDPOINT`, and `OTEL_EXPORTER_OTLP_HEADERS` are
-optional (see "Observability"); a value that is given is checked, and a malformed one
-stops start-up and names the setting, never its value.
+`APP_ENV` is `local` (default) or `production`; any other value stops start-up and names the
+setting (EPIC-11 spec, section 2.7). With `production`, `SENTRY_DSN`, `OTEL_EXPORTER_OTLP_ENDPOINT`,
+`OTEL_EXPORTER_OTLP_HEADERS`, and `ACCESS_TOKEN_PUBLIC_KEYS` are required: a missing one stops
+start-up and names the setting, never its value. Locally and in tests they stay optional (see
+"Observability"); a value that is given is checked either way, and a malformed one stops start-up
+and names the setting. `render.yaml` sets `APP_ENV=production` and declares the four with
+`sync: false`.
+
+`DATABASE_POOL_SIZE` (default 5, at least 1) and `DATABASE_MAX_OVERFLOW` (default 10, at least 0)
+size the connection pool of each process; the API, the worker, and the scheduler each have their
+own. `render.yaml` sets 3 and 2 (at most 5 each, 15 for the three processes) to stay inside
+Supabase's free session pooler (about 15 clients).
 
 ## Observability
 
