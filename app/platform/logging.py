@@ -56,6 +56,7 @@ from opentelemetry.trace import Link, Status, StatusCode
 from redis.asyncio import Redis
 from sentry_sdk.transport import Transport
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError, StatementError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -107,6 +108,100 @@ _QUIET_LOGGERS = ("httpx", "httpcore")
 
 _HANDLER_MARK = "_tripmate_stdout_json"
 _configure_lock = threading.Lock()
+
+
+# -- Database errors in Sentry events ------------------------------------------------------
+
+# PostgreSQL quotes the rejected value in an error's message and DETAIL (`invalid input syntax
+# for integer: "<email>"`, `Key (email)=(<email>) already exists`). A database error reaches
+# Sentry with its type, SQLSTATE, constraint, table, and column names and its stack, not that text.
+_DATABASE_ATTRIBUTES = ("sqlstate", "constraint_name", "table_name", "column_name")
+_MAX_CHAIN = 20
+
+
+def _is_database_error(error: BaseException) -> bool:
+    if isinstance(error, DBAPIError | StatementError):
+        return True
+    # SQLAlchemy's asyncpg adapter errors are plain exceptions that carry the asyncpg error's
+    # `sqlstate` and have it as `__cause__`.
+    if isinstance(getattr(error, "sqlstate", None), str):
+        return True
+    try:
+        from asyncpg.exceptions import PostgresError  # type: ignore[import-untyped]
+    except ImportError:  # pragma: no cover - asyncpg is a dependency
+        return False
+    return isinstance(error, PostgresError)
+
+
+def _linked_errors(error: BaseException) -> list[BaseException]:
+    """The exception and everything it links to: `__cause__`, `__context__`, SQLAlchemy `.orig`."""
+    found: list[BaseException] = []
+    pending: list[BaseException] = [error]
+    while pending and len(found) < _MAX_CHAIN:
+        current = pending.pop()
+        if any(current is seen for seen in found):
+            continue
+        found.append(current)
+        for link in (
+            current.__cause__,
+            current.__context__,
+            getattr(current, "orig", None),
+        ):
+            if isinstance(link, BaseException):
+                pending.append(link)
+    return found
+
+
+def _database_summary(error: BaseException, chain: list[BaseException]) -> str:
+    """A summary of a database error built from its type and its identifying attributes only."""
+    parts = [type(error).__name__]
+    for name in _DATABASE_ATTRIBUTES:
+        for candidate in [error, *chain]:
+            value = getattr(candidate, name, None)
+            if isinstance(value, str) and value:
+                parts.append(f"{name}={value}")
+                break
+    return " ".join(parts)
+
+
+def _database_texts(chain: list[BaseException]) -> list[str]:
+    """The message lines of the database errors of a chain (what must not travel)."""
+    texts: list[str] = []
+    for error in chain:
+        if not _is_database_error(error):
+            continue
+        for source in (str(error), *(str(a) for a in error.args)):
+            texts.extend(line.strip() for line in source.splitlines() if len(line.strip()) >= 4)
+    return texts
+
+
+def scrub_database_errors(event: Any, hint: Any) -> Any:
+    """`before_send` of the Sentry client: no database message or DETAIL in an event."""
+    try:
+        values = (event.get("exception") or {}).get("values") or []
+        exc_info = (hint or {}).get("exc_info")
+        error = exc_info[1] if exc_info else None
+        if not values or not isinstance(error, BaseException):
+            return event
+        chain = _linked_errors(error)
+        if not any(_is_database_error(e) for e in chain):
+            return event
+        texts = _database_texts(chain)
+        for entry in values:
+            name = entry.get("type")
+            matches = [e for e in chain if name in (type(e).__name__, type(e).__qualname__)]
+            text_value = str(entry.get("value") or "")
+            database = [e for e in matches if _is_database_error(e)]
+            carries = any(piece in text_value for piece in texts)
+            if database or (matches and carries):
+                source = database[0] if database else matches[0]
+                entry["value"] = _database_summary(source, chain)
+            elif carries:
+                entry["value"] = str(name)
+    except Exception:
+        # Never let an event with possibly quoted values through when the scrub itself failed.
+        return None
+    return event
 
 
 # -- Log lines ------------------------------------------------------------------------------
@@ -373,6 +468,8 @@ class Observability:
                 default_integrations=False,
                 integrations=[],
                 data_collection=_NO_REQUEST_DATA,
+                before_send=scrub_database_errors,
+                max_breadcrumbs=0,
                 shutdown_timeout=SENTRY_SHUTDOWN_TIMEOUT_SECONDS,
             )
 

@@ -275,7 +275,9 @@ stops start-up and names the setting, never its value.
   exporter when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; there is no metrics route. Card F9 feeds
   the queue gauges through `Observability.set_queue_state`; they read 0 until then.
 - An unexpected exception goes to Sentry with the `RELEASE_VERSION` release and a `request_id`
-  tag, when `SENTRY_DSN` is set. No request data and no local variable is sent.
+  tag, when `SENTRY_DSN` is set. No request data and no local variable is sent. A database error
+  goes with its type, SQLSTATE, constraint, table and column names and its stack, never the
+  database's message or DETAIL (they quote the rejected value); `scrub_database_errors` does it.
 - Each `create_app` call makes its own providers and Sentry client and never sets
   OpenTelemetry's global providers. Sending happens in background threads, so a request does
   not wait for Sentry or the collector; the end of the app's lifespan flushes with a short
