@@ -1642,9 +1642,10 @@ app = create_app(
   record that reaches the root logger (`caplog`: its text, each record's
   message, arguments, and fields, a formatted traceback included), and in every
   span of the request (an in-memory span exporter; section "F10:
-  Traces"), which holds a `SERVER` span and a `postgresql` query span. Sentry
-  still receives the full error (F10-3); F10-2 asserts nothing about
-  Sentry here and sets no `SENTRY_DSN`.
+  Traces"), which holds a `SERVER` span and a `postgresql` query span.
+  Sentry does not receive the full database error either: it follows the
+  rule of spec 3.5 (section "F10: Error reporting"). F10-2 asserts nothing
+  about Sentry here and sets no `SENTRY_DSN`.
 - The tests' route for this uses `get_session` (section "F3: Database
   session") in a temporary module's `api.py`, catches the exception only
   to keep `type(error).__name__` in a module list, and raises it
@@ -1689,6 +1690,20 @@ app = create_app(
   whose `exception` holds the exception's message, whose `release` is
   `RELEASE_VERSION`, and whose `tags` hold `request_id` equal to the
   response's `X-Request-Id`.
+- A database error (an SQLAlchemy exception that wraps an asyncpg one)
+  reaches Sentry without the values it quotes (spec 3.5, section 5.1):
+  the event holds its error type, its SQLSTATE code, and its constraint,
+  table, and column names, and the stack, but not the database's message
+  or its `DETAIL` (which quote the rejected value, for example
+  `Key (email)=(<value>) already exists.`). Every other error keeps its
+  message; F10-3 raises a plain `RuntimeError`, so its event holds the
+  message.
+- The rule covers a database error wherever it sits in what is captured:
+  inside an exception group (a `TaskGroup` failure whose sub-exceptions
+  include it) and inside a chain of wrapping errors (`__cause__` or
+  `__context__`, at any depth). Each database error in the group or the
+  chain reaches Sentry without its message or `DETAIL`; the other
+  exceptions there keep theirs.
 - The tests read the events with `envelope.get_event()` on each envelope
   the transport received, and look for the one whose exception value
   holds the random message the handler raised.
