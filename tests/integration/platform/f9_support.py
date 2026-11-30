@@ -4,8 +4,9 @@ and cleanup").
 The tests call the background work as awaitable functions of `app.platform.jobs`, one pass at a
 time, against the real PostgreSQL and Redis: one publish pass of the outbox, one run of a
 handler's job, one tick of the scheduler, one cleanup. They pass a `Registry` they build
-themselves. They see what was enqueued by reading the Taskiq queue in Redis (the list
-`QUEUE_NAME`), and what was published by subscribing to the trip's channel.
+themselves. They see what was enqueued by reading the Taskiq queue in Redis (the stream
+`QUEUE_NAME` of a `taskiq_redis.RedisStreamBroker`), and what was published by subscribing to the
+trip's channel.
 """
 
 from __future__ import annotations
@@ -84,7 +85,7 @@ async def redis_fixture() -> AsyncIterator[Redis]:
 
 @pytest.fixture(name="queue")
 async def queue_fixture() -> AsyncIterator[Redis]:
-    """A Redis client of the test's own; the Taskiq queue is empty before and after the test."""
+    """A Redis client of the test's own; the Taskiq stream is deleted before and after the test."""
     from app.platform.jobs import QUEUE_NAME
 
     client = Redis.from_url(real_redis_url())
@@ -98,10 +99,16 @@ async def queue_fixture() -> AsyncIterator[Redis]:
 
 @pytest.fixture(name="broker")
 async def broker_fixture() -> AsyncIterator[Any]:
-    """The app's Taskiq broker on the real Redis, started."""
-    from app.platform.jobs import create_broker
+    """The app's Taskiq broker on the real Redis, started: a stream broker, which acks jobs."""
+    from taskiq_redis import RedisStreamBroker
+
+    from app.platform.jobs import QUEUE_NAME, create_broker
 
     made = create_broker(real_redis_url())
+    assert isinstance(made, RedisStreamBroker), (
+        f"create_broker gave a {type(made).__name__}, not a taskiq_redis.RedisStreamBroker"
+    )
+    assert made.queue_name == QUEUE_NAME
     await made.startup()
     try:
         yield made
@@ -115,9 +122,10 @@ async def enqueued(queue: Redis) -> list[Any]:
 
     from app.platform.jobs import QUEUE_NAME
 
-    raw = await queue.lrange(QUEUE_NAME, 0, -1)
-    # LPUSH puts the newest first.
-    return [TaskiqMessage.model_validate_json(item) for item in reversed(raw)]
+    # XRANGE gives the stream's entries oldest first; RedisStreamBroker.kick writes the
+    # message in the field `data`.
+    entries = await queue.xrange(QUEUE_NAME, "-", "+")
+    return [TaskiqMessage.model_validate_json(fields[b"data"]) for _entry_id, fields in entries]
 
 
 @pytest.fixture(name="listener")

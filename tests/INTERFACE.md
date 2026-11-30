@@ -1853,7 +1853,7 @@ few seconds, a tick every minute, a cleanup every day) is the code's.
 
 ```python
 from app.platform.jobs import (
-    QUEUE_NAME,              # str: the Redis list of the Taskiq queue
+    QUEUE_NAME,              # str: the Redis stream of the Taskiq queue
     SCHEDULER_TICK_SECONDS,  # int: 60
     DueJob,
     cleanup,
@@ -1864,7 +1864,7 @@ from app.platform.jobs import (
 )
 from app.platform.redis_client import create_redis  # as on main
 
-broker = create_broker(redis_url)  # a taskiq_redis.ListQueueBroker on QUEUE_NAME
+broker = create_broker(redis_url)  # a taskiq_redis.RedisStreamBroker on QUEUE_NAME
 await broker.startup()             # the tests start it and shut it down
 
 published: int = await publish_outbox(engine, redis, broker, registry)
@@ -1879,12 +1879,19 @@ await cleanup(engine)
   own sessions and commit them; they never close the engine, the client,
   or the broker.
 - Jobs go through Taskiq on Redis: `create_broker` gives a
-  `taskiq_redis.ListQueueBroker` whose queue is the Redis list
-  `QUEUE_NAME`, with Taskiq's JSON formatter. The tests see what was
-  enqueued by reading that list (`LRANGE`, oldest last, as `LPUSH` puts
-  it) and decoding each item with `taskiq.TaskiqMessage.model_validate_json`;
-  they delete the list before and after each test. Every job the
-  functions below enqueue goes to that list.
+  `taskiq_redis.RedisStreamBroker` whose queue is the Redis stream
+  `QUEUE_NAME` (a consumer group reads it and acknowledges each message),
+  with Taskiq's JSON formatter. The tests see what was enqueued by reading
+  that stream (`XRANGE QUEUE_NAME - +`, oldest first) and decoding each
+  entry's `data` field (the field `RedisStreamBroker.kick` writes) with
+  `taskiq.TaskiqMessage.model_validate_json`; they delete the stream key
+  before and after each test. Every job the functions below enqueue goes
+  to that stream (product owner's decision on review finding R1-1 of
+  PR #39, replacing the list queue, which lost a job when the worker died).
+- A job is acknowledged only after it finished, so a job whose worker dies
+  or is redeployed is delivered again. A failed handler job is retried
+  with backoff. The exact retry count and backoff are the code's choice;
+  the tests do not check them.
 - Each call returns within 30 seconds, also when Redis does not answer.
 
 ### F9: The outbox publisher
