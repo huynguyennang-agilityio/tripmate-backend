@@ -74,9 +74,8 @@ RETRY_DELAY_MAX_SECONDS = 30
 # reads and claims only what it can start (`max_jobs` messages, `xread_count` and
 # `unacknowledged_batch_size`), so a message waits for at most one run of the longest job ahead of
 # it, then its own run, plus a retry delay: two maximum timeouts and the delay. Three timeouts
-# and the delay leave half a timeout of margin.
+# and the delay leave half a timeout of margin (a test checks the relation).
 IDLE_TIMEOUT_MS = (3 * MAX_JOB_TIMEOUT_SECONDS + RETRY_DELAY_MAX_SECONDS) * 1000
-assert IDLE_TIMEOUT_MS >= (2 * MAX_JOB_TIMEOUT_SECONDS + RETRY_DELAY_MAX_SECONDS) * 1000
 # SIGTERM waits this long for running jobs; the deploy's stop grace period must be longer.
 WORKER_STOP_WAIT_SECONDS = 20.0
 # Redis: seconds to connect, and to wait for an answer. The wait is longer than the stream
