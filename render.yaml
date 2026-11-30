@@ -1,0 +1,54 @@
+# Production until the beta (EPIC-11 spec, section 2.8; ADR-0008).
+#
+# One free web service runs the API, the worker, and the scheduler together from the one backend
+# image, each process still with its own command (app/all_in_one.py), and Render's free Key Value
+# is the queue and cache. There is no database here: PostgreSQL is a Supabase project, reached
+# through its session pooler (port 5432), and DATABASE_URL is a secret the product owner sets on
+# Render. Moving the three processes to separate instances before the beta changes this file only.
+#
+# Deploying: set the image tag below to the release tag to run and push; to roll back, set the
+# previous tag (or redeploy the previous image on Render). The image's release version is the tag.
+services:
+  - type: web
+    name: tripmate-backend
+    runtime: image
+    image:
+      # The image published for each release tag (.github/workflows/release-image.yml). If the
+      # package is private, add its registry credentials on Render (Settings > Registry).
+      url: ghcr.io/huynguyennang-agilityio/tripmate-backend:v0.1.0
+    plan: free
+    region: singapore
+    # Migrations first (Render's pre-deploy step is paid only). When they fail the shell exits
+    # non-zero, the three processes never start, the new instance never passes the health check,
+    # and Render keeps the previous one serving. `exec` makes the launcher the container's main
+    # process, so SIGTERM from Render reaches it, and it passes the signal to the three processes.
+    dockerCommand: sh -c "python -m alembic upgrade head && exec python -m app.all_in_one"
+    healthCheckPath: /v1/health
+    # The worker waits up to 20 s for running jobs when it stops (WORKER_STOP_WAIT_SECONDS); the
+    # launcher gives the processes 50 s; Render waits this long before it kills the instance.
+    maxShutdownDelaySeconds: 60
+    envVars:
+      - key: DATABASE_URL
+        # The Supabase session pooler, postgresql+asyncpg://... (never the transaction pooler).
+        sync: false
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: tripmate-redis
+          property: connectionString
+      - key: ACCESS_TOKEN_PUBLIC_KEYS
+        sync: false
+      - key: SENTRY_DSN
+        sync: false
+      - key: OTEL_EXPORTER_OTLP_ENDPOINT
+        sync: false
+      - key: OTEL_EXPORTER_OTLP_HEADERS
+        sync: false
+
+  - type: keyvalue
+    name: tripmate-redis
+    plan: free
+    region: singapore
+    maxmemoryPolicy: noeviction
+    # No access from outside Render: only the services of this workspace reach it.
+    ipAllowList: []
