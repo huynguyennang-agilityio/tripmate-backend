@@ -544,3 +544,16 @@ async def test_F9_R2_4_depth_and_waiting_items_are_right_above_a_thousand_messag
     assert state.oldest_id is not None
     assert len(await step(jobs._waiting_items(made))) == 1500
     await made.shutdown()
+
+
+def test_F9_R2b_1_a_worker_reads_and_claims_no_more_than_it_runs() -> None:
+    from app.platform.modules import MAX_JOB_TIMEOUT_SECONDS
+
+    made = jobs.create_broker(real_redis_url(), max_jobs=3)
+    assert made.count == 3
+    assert made.unacknowledged_batch_size == 3
+    default = jobs.create_broker(real_redis_url())
+    assert default.count == default.unacknowledged_batch_size == jobs.MAX_ASYNC_JOBS
+    # One run of the longest job ahead, the message's own run, and a retry delay.
+    longest = 2 * MAX_JOB_TIMEOUT_SECONDS + jobs.RETRY_DELAY_MAX_SECONDS
+    assert default.idle_timeout >= longest * 1000

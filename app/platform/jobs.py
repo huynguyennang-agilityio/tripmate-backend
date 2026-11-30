@@ -41,7 +41,7 @@ from taskiq.middlewares.smart_retry_middleware import SmartRetryMiddleware
 from taskiq_redis import RedisStreamBroker
 
 from app.platform.logging import Observability
-from app.platform.modules import EventHandler, Job, JobOptions, Registry
+from app.platform.modules import MAX_JOB_TIMEOUT_SECONDS, EventHandler, Job, JobOptions, Registry
 
 QUEUE_NAME = "tripmate:jobs"
 # The one Taskiq task every handler job is a message of.
@@ -68,11 +68,15 @@ GROUP_NAME = "tripmate"
 # and 8 s (plus up to 1 s of jitter) between the attempts.
 JOB_TIMEOUT_SECONDS = 60
 JOB_ATTEMPTS = 5
-# An unacknowledged message idle this long (its worker died) goes to another consumer. A live
-# worker reads only what it can start (`max_jobs` messages), so a message waits for at most one
-# job's run (`MAX_JOB_TIMEOUT_SECONDS`) before its own, and its own run, plus a retry delay of at
-# most 30 s, must also end first: twice the longest timeout plus the delay is below this.
-IDLE_TIMEOUT_MS = 900_000
+# The longest wait of a retry (`SmartRetryMiddleware`'s `max_delay_exponent`).
+RETRY_DELAY_MAX_SECONDS = 30
+# An unacknowledged message idle this long (its worker died) goes to another consumer. A worker
+# reads and claims only what it can start (`max_jobs` messages, `xread_count` and
+# `unacknowledged_batch_size`), so a message waits for at most one run of the longest job ahead of
+# it, then its own run, plus a retry delay: two maximum timeouts and the delay. Three timeouts
+# and the delay leave half a timeout of margin.
+IDLE_TIMEOUT_MS = (3 * MAX_JOB_TIMEOUT_SECONDS + RETRY_DELAY_MAX_SECONDS) * 1000
+assert IDLE_TIMEOUT_MS >= (2 * MAX_JOB_TIMEOUT_SECONDS + RETRY_DELAY_MAX_SECONDS) * 1000
 # SIGTERM waits this long for running jobs; the deploy's stop grace period must be longer.
 WORKER_STOP_WAIT_SECONDS = 20.0
 # Redis: seconds to connect, and to wait for an answer. The wait is longer than the stream
@@ -177,6 +181,7 @@ def create_broker(
         idle_timeout=idle_timeout_ms,
         max_connection_pool_size=max_jobs + 10,
         xread_count=max_jobs,
+        unacknowledged_batch_size=max_jobs,
         socket_connect_timeout=REDIS_CONNECT_TIMEOUT_SECONDS,
         socket_timeout=REDIS_SOCKET_TIMEOUT_SECONDS,
         socket_keepalive=True,
@@ -188,7 +193,7 @@ def create_broker(
             default_delay=2,
             use_jitter=True,
             use_delay_exponent=True,
-            max_delay_exponent=30,
+            max_delay_exponent=RETRY_DELAY_MAX_SECONDS,
         )
     )
     broker.register_task(_handler_task(broker), task_name=HANDLER_TASK_NAME, **_labels(None))
