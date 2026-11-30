@@ -5,6 +5,10 @@
 # as Grafana Cloud's Prometheus stores them. Check the names in Explore after the first push; if
 # Grafana spells one differently, change it in `expr` here and re-import.
 #
+# Timing: a rule fires when its window says so, so the error-rate, job-age, and outbox rules have
+# `for: 0s` (the window of the expression is the wait: 5 minutes of rate, a job older than 300 s,
+# an outbox row waiting for 10 minutes by `min_over_time[10m]`). The latency rule keeps `for: 5m`.
+#
 # `grafanacloud-prom` is the UID of the default Prometheus data source of a Grafana Cloud stack.
 # The free web instance sleeps when idle and then sends no metric, so "no data" and errors do not
 # fire an alert. No contact point is set: the default policy of the stack decides who is told.
@@ -64,7 +68,7 @@ groups:
       - uid: tripmate-error-rate
         title: Error rate over 5 percent
         condition: C
-        for: 5m
+        for: 0s
         noDataState: OK
         execErrState: OK
         annotations:
@@ -110,7 +114,7 @@ groups:
       - uid: tripmate-job-age
         title: Oldest waiting job older than 5 minutes
         condition: C
-        for: 1m
+        for: 0s
         noDataState: OK
         execErrState: OK
         annotations:
@@ -156,7 +160,7 @@ groups:
       - uid: tripmate-outbox-not-draining
         title: Outbox not draining
         condition: C
-        for: 5m
+        for: 0s
         noDataState: OK
         execErrState: OK
         annotations:

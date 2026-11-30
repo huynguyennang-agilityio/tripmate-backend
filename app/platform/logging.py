@@ -107,6 +107,11 @@ _STANDARD_METHODS = frozenset(
 # Libraries whose own INFO line logs a full request URL, query string included.
 _QUIET_LOGGERS = ("httpx", "httpcore")
 
+# Bucket upper bounds of `http.server.request.duration`, in seconds (the OpenTelemetry semantic
+# convention's advice). Without them the SDK uses bounds sized for milliseconds (0, 5, 10, ...),
+# and a P95 computed from the buckets of a metric in seconds reads about 4.75 s at any traffic.
+REQUEST_DURATION_BUCKETS = [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10]
+
 _HANDLER_MARK = "_tripmate_stdout_json"
 _configure_lock = threading.Lock()
 
@@ -492,6 +497,7 @@ class Observability:
             "http.server.request.duration",
             unit="s",
             description="Time to answer an HTTP request",
+            explicit_bucket_boundaries_advisory=REQUEST_DURATION_BUCKETS,
         )
         meter.create_observable_gauge(
             "tripmate.queue.depth",
