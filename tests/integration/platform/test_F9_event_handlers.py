@@ -137,6 +137,33 @@ async def test_F9_5_event_with_two_registered_handlers_gives_one_job_per_handler
 
 # --- F9-6 ---------------------------------------------------------------------------------
 
+# What `guarded_handler` was given, one entry per call.
+seen_events: list[dict[str, Any]] = []
+
+
+async def guarded_handler(session: Any, event: Any) -> None:
+    """Re-checks the database before acting (architecture.md, section 10): it writes its row
+    only when no row for the event it is given exists yet. The platform keeps no record of
+    handled jobs; the handler is responsible (product owner, F9-6)."""
+    seen_events.append(
+        {
+            "id": event.id,
+            "trip_id": event.trip_id,
+            "trip_seq": event.trip_seq,
+            "type": event.type,
+            "payload": event.payload,
+        }
+    )
+    # The table name is made by the test, never taken from input.
+    await session.execute(
+        text(
+            f"INSERT INTO {PROBE['table']} (label, event_id) "  # noqa: S608
+            f"SELECT :label, :event_id WHERE NOT EXISTS "
+            f"(SELECT 1 FROM {PROBE['table']} WHERE event_id = :event_id)"
+        ),
+        {"label": f"guarded:{event.payload['id']}", "event_id": event.id},
+    )
+
 
 @pytest.mark.asyncio
 async def test_F9_6_handler_job_that_runs_twice_for_one_event_changes_nothing_the_second_time(
@@ -144,28 +171,32 @@ async def test_F9_6_handler_job_that_runs_twice_for_one_event_changes_nothing_th
 ) -> None:
     from app.platform.jobs import run_event_handler
 
+    seen_events.clear()
     registry = Registry()
-    registry.add_event_handler(EVENT_TYPE, readiness_handler)
+    registry.add_event_handler(EVENT_TYPE, guarded_handler)
     trip_id = uuid.uuid4()
-    await add_and_commit(engine, trip_id, {"id": "expense-1", "version": 1})
-    await add_and_commit(engine, trip_id, {"id": "expense-2", "version": 1})
-    assert await _publish(engine, redis, broker, registry) == 2
-    first, second = _handler_jobs(await enqueued(queue))
-    events = [row["id"] for row in await outbox_rows(engine)]
-    assert [first["event_id"], second["event_id"]] == events
+    payload = {"id": "expense-1", "version": 1}
+    await add_and_commit(engine, trip_id, payload)
+    assert await _publish(engine, redis, broker, registry) == 1
+    [job] = _handler_jobs(await enqueued(queue))
+    [row] = await outbox_rows(engine)
+    assert job == {"event_id": row["id"], "handler": handler_name(guarded_handler)}
 
-    await step(run_event_handler(engine, registry, **first))
+    await step(run_event_handler(engine, registry, **job))
     after_first_run = await _probe_rows(engine)
-    assert after_first_run == [("readiness:expense-1", events[0])]
+    assert after_first_run == [("guarded:expense-1", row["id"])]
 
     # The same job again, for the same event and handler.
-    await step(run_event_handler(engine, registry, **first))
+    await step(run_event_handler(engine, registry, **job))
 
+    # Exactly one row: the second run changed nothing.
     assert await _probe_rows(engine) == after_first_run
-
-    # The same handler's job for another event still runs.
-    await step(run_event_handler(engine, registry, **second))
-    assert await _probe_rows(engine) == [
-        ("readiness:expense-1", events[0]),
-        ("readiness:expense-2", events[1]),
-    ]
+    # Both runs gave the handler the same event.
+    expected = {
+        "id": row["id"],
+        "trip_id": trip_id,
+        "trip_seq": 1,
+        "type": EVENT_TYPE,
+        "payload": payload,
+    }
+    assert seen_events == [expected, expected]

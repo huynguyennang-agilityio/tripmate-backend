@@ -1631,11 +1631,15 @@ await cleanup(engine)
   `AsyncSession` in a transaction the platform commits after the handler
   returns (the handler never commits); `event` has the attributes `id`,
   `trip_id`, `trip_seq`, `type`, `payload` (a dict), and `created_at`.
-- The job is idempotent for its event and handler (spec, section 2.5):
-  the probe handler of the tests inserts one row each time it is called,
-  and is not idempotent by itself. A second run of the same job leaves
-  the probe table as the first run left it (F9-6); the job of the same
-  handler for another event still runs.
+- The platform does not dedupe handler jobs and keeps no record of
+  handled jobs (no table): each handler is idempotent itself and
+  re-checks the database before acting (architecture.md, section 10;
+  product owner's decision on F9-6). Running the same job again calls
+  the handler again, with the same event: the same `id`, `trip_id`,
+  `trip_seq`, `type`, and `payload`.
+- F9-6's probe handler writes its row only when no row for the event's
+  `id` exists. The job run twice leaves exactly one row, and the handler
+  was given the same event both times.
 
 ### F9: The scheduler
 
@@ -1673,7 +1677,7 @@ await cleanup(engine)
 | F9-3 | A second pass after publishing two events; then one new event | The second pass returns `0` and publishes nothing, the rows keep their `published_at`; the next pass publishes only the new one (`seq` `3`) |
 | F9-4 | A pass with Redis on a closed port | It raises or returns `0`; `published_at` stays empty; the next pass publishes the event |
 | F9-5 | An event of a type with two handlers, and a third handler of another type | Two messages in the queue, one per handler, with the event's `id`; nothing runs yet; a pass with nothing new enqueues nothing; each job runs its own handler |
-| F9-6 | The same handler's job run twice for one event | The probe table is unchanged by the second run; the job for a second event still runs |
+| F9-6 | The job of a handler that re-checks the database, run twice for one event | Exactly one row; the handler was given the same event (`id`, `trip_id`, `trip_seq`, `type`, `payload`) both times |
 | F9-7 | A due-work query with one due row and one row due tomorrow | `SCHEDULER_TICK_SECONDS == 60`; nothing in the queue before the tick; the tick returns `1` and enqueues the due item only |
 | F9-8 | A tick while nothing is due; the row comes due; a new broker and registry tick | The first tick enqueues nothing; the tick after the restart enqueues the item |
 | F9-9 | Idempotency keys of 25 and 23 hours | Cleanup deletes the first and keeps the second |
