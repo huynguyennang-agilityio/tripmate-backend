@@ -55,6 +55,10 @@ What the tests need from the code, and nothing more, card by card:
   6.2 and 6.3, and api-design.md, section 5.1 (the `event` message)
   (cases F9-1 to F9-10), in the section "F9: Worker, scheduler, and
   cleanup".
+- F11 Local stack, image, and production on Render: from the EPIC-11
+  spec, version 3.8, sections 2.7 and 2.8 and the two F11 decisions on
+  seed data and the smoke set in 5.1 (case F11-1; F11-2 to F11-6 are
+  manual checks), in the section "F11: Local stack and seed".
 
 ## Running the tests
 
@@ -1987,3 +1991,66 @@ await cleanup(engine)
 | F9-8 | A tick while nothing is due; the row comes due; a new broker and registry tick | The first tick enqueues nothing; the tick after the restart enqueues the item |
 | F9-9 | Idempotency keys of 25 and 23 hours | Cleanup deletes the first and keeps the second |
 | F9-10 | A published outbox row of 8 days and an unpublished one of 8 days | Cleanup deletes the first and keeps the second |
+
+## F11: Local stack and seed
+
+F11-1 is an end-to-end smoke test in `tests/e2e/test_F11_compose_stack.py`. The seed
+command also has two integration tests in
+`tests/integration/platform/test_F11_seed_command.py`.
+
+### F11: The seed command
+
+```python
+# app/<module>/__init__.py
+async def seed(session: AsyncSession) -> None: ...
+
+def register(registry):          # app.platform.modules.Registry
+    registry.add_seed(seed)      # as add_job and add_event_handler
+```
+
+- `Registry.add_seed(seed)` (`app/platform/modules.py`) registers a module's seed
+  function; `scan_modules()` collects them from each module's `register(registry)` hook.
+- `python -m app.seed`, run from the repository root with the settings of section
+  "Settings" in its environment (the tests give a real `DATABASE_URL` and `REDIS_URL`),
+  scans `app/` and calls every registered seed function once per run, as
+  `await seed(session)`: `session` is an `AsyncSession` on `DATABASE_URL` in a transaction
+  the platform commits after the seed returns (the seed never commits). It exits with `0`
+  within 60 seconds when every seed returned.
+- The platform keeps no record of the seeds it ran (no table): each run calls each seed
+  again, and each module's seed is idempotent itself, so running the command again changes
+  nothing.
+- With no module seed (F11 itself), the command exits with `0` and changes no table.
+
+| Test | Given | Expected |
+|------|-------|----------|
+| `test_F11_seed_command_with_no_module_seed_exits_0_and_changes_nothing` | A new database at the head migration; the command run twice | Both runs exit `0`; every `public` table and its row count are as before |
+| `test_F11_seed_command_runs_a_registered_module_seed_once_per_run_and_commits_it` | A temporary module whose `register` calls `registry.add_seed(seed)`; its seed creates a table if missing, inserts one row with `ON CONFLICT DO NOTHING`, and appends a line to the file named by `F11_SEED_PROBE_LOG`; the command run twice | Each run exits `0` and calls the seed exactly once (one line, then two); after the first run the table holds 1 row (committed); the second run leaves every table and count as after the first |
+
+### F11: The compose stack (F11-1)
+
+The test never starts or stops the stack: the CI job `e2e-smoke` starts it first
+(`docker compose up --wait` or similar) and runs `pytest tests/e2e`. The test runs
+`docker compose ...` and `docker inspect` from the repository root, so `compose.yaml` (its
+`name`, or `COMPOSE_PROJECT_NAME` / `COMPOSE_FILE` when the job sets them) picks the
+project. A missing `docker` command, a stack that is not running, or a closed port fails the
+test; it never skips.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `E2E_BASE_URL` | `http://127.0.0.1:8000` | Where the stack's API answers HTTP |
+| `E2E_DATABASE_URL` | `postgresql+asyncpg://tripmate@127.0.0.1:5432/tripmate` | The stack's PostgreSQL, the database the API, the migrations, and the seed use |
+
+The compose services the test reads (other services are the code's choice):
+
+| Service | Kind | What the test reads |
+|---------|------|---------------------|
+| `api` | Keeps running | Exactly one container; `RELEASE_VERSION` in its environment (`docker inspect`, `Config.Env`) |
+| `migrate` | One-shot | Exactly one container (`docker compose ps --all --quiet migrate`), `exited` with exit code `0` |
+| `seed` | One-shot | Exactly one container, `exited` with exit code `0`; its command (`Path` and `Args`) contains `app.seed`; it started no earlier than `migrate` finished (`State.StartedAt` >= `State.FinishedAt`) |
+
+| Case | Expected |
+|------|----------|
+| F11-1 | `GET <E2E_BASE_URL>/v1/health` answers `200` within 30 seconds; the JSON body's `version` equals the `api` container's `RELEASE_VERSION`; `alembic_version` in `E2E_DATABASE_URL` holds exactly one row, the repository's single Alembic head (read from `alembic.ini` and `migrations/`, never written in the test); `migrate` and `seed` are as in the table above |
+
+- `tests/e2e/` is left out of the ordinary test run (`pytest tests`, the `unit` and
+  `integration` CI jobs); how is the code's choice (spec 2.8).
