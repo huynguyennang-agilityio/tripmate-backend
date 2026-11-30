@@ -272,8 +272,9 @@ stops start-up and names the setting, never its value.
 - Traces (FastAPI, SQLAlchemy, Redis; `Observability.instrument_http_client` for an `httpx`
   client) and metrics (`http.server.request.duration`, `tripmate.queue.depth`,
   `tripmate.job.age`, `tripmate.outbox.waiting`) are pushed with the OpenTelemetry OTLP
-  exporter when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; there is no metrics route. Card F9 feeds
-  the queue gauges through `Observability.set_queue_state`; they read 0 until then.
+  exporter when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; there is no metrics route. The worker feeds
+  the queue gauges through `Observability.set_queue_state`, and the worker and the scheduler add
+  spans (`Observability.span`).
 - An unexpected exception goes to Sentry with the `RELEASE_VERSION` release and a `request_id`
   tag, when `SENTRY_DSN` is set. No request data and no local variable is sent. A database error
   goes with its type, SQLSTATE, constraint, table and column names and its stack, never the
