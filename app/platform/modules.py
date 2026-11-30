@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from fastapi import APIRouter, FastAPI
+from sqlalchemy.ext.asyncio import AsyncSession
 
 APP_DIR = Path(__file__).resolve().parent.parent
 API_PREFIX = "/v1"
@@ -38,6 +39,9 @@ NOT_MODULES = frozenset({"platform"})
 Job = Callable[..., Awaitable[object]]
 EventHandler = Callable[..., Awaitable[object]]
 DueWorkQuery = Callable[..., Awaitable[object]]
+# A module's seed (F11): called as `await seed(session)` by `python -m app.seed`, in a transaction
+# the platform commits afterwards. It never commits, and running it again changes nothing.
+Seed = Callable[[AsyncSession], Awaitable[object]]
 # Asked with the token's session ID: is the session still active? (`identity`, EPIC-01)
 SessionHook = Callable[[uuid.UUID], Awaitable[bool]]
 
@@ -74,6 +78,8 @@ class Registry:
     due_work: list[DueWorkQuery] = field(default_factory=list)
     # The limits a module set for a job or a handler; absent: the platform default.
     job_options: dict[Callable[..., Awaitable[object]], JobOptions] = field(default_factory=dict)
+    # The seed functions of the modules, in module name order (`python -m app.seed`).
+    seeds: list[Seed] = field(default_factory=list)
     # Codes of the form `<area>.<reason>` that the module can return.
     error_codes: set[str] = field(default_factory=set)
     # The one hook that tells the access check whether a session is active.
@@ -103,6 +109,10 @@ class Registry:
     ) -> None:
         if timeout is not None or retries is not None:
             self.job_options[func] = JobOptions(timeout, retries)
+
+    def add_seed(self, seed: Seed) -> None:
+        """Register the module's seed function (see `app/seed.py`)."""
+        self.seeds.append(seed)
 
     def add_due_work(self, query: DueWorkQuery) -> None:
         self.due_work.append(query)
