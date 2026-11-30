@@ -15,14 +15,16 @@ services:
     image:
       # The image published for each release tag (.github/workflows/release-image.yml). The
       # package is public (EPIC-11 spec, section 2.8), so Render needs no registry credentials.
-      url: ghcr.io/huynguyennang-agilityio/tripmate-backend:v0.1.0
+      url: ghcr.io/huynguyennang-agilityio/tripmate-backend:v0.1.1
     plan: free
     region: singapore
-    # Migrations first (Render's pre-deploy step is paid only). When they fail the shell exits
-    # non-zero, the three processes never start, the new instance never passes the health check,
-    # and Render keeps the previous one serving. `exec` makes the launcher the container's main
-    # process, so SIGTERM from Render reaches it, and it passes the signal to the three processes.
-    dockerCommand: sh -c "python -m alembic upgrade head && exec python -m app.all_in_one"
+    # Migrations first (Render's pre-deploy step is paid only): `--migrate` makes the launcher run
+    # `alembic upgrade head` before it starts anything. When they fail it exits non-zero, the three
+    # processes never start, the new instance never passes the health check, and Render keeps the
+    # previous one serving. One plain command, no `sh -c "..."`: Render does not pass the quotes
+    # through. The launcher is the container's main process, so SIGTERM from Render reaches it, and
+    # it passes the signal to the three processes.
+    dockerCommand: python -m app.all_in_one --migrate
     healthCheckPath: /v1/health
     # Render waits 30 s after SIGTERM before it kills the instance. The free plan cannot change
     # this (maxShutdownDelaySeconds is paid only), so the launcher gives the processes 25 s and the

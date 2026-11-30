@@ -62,7 +62,7 @@ minutes. Each fires at the end of its window (error rate, job age, and outbox ha
    spec section 2.8 decides; Render then pulls it with no registry credentials.
 2. Set the image tag in `render.yaml` to the new tag, merge, and let Render deploy it (or set the
    tag in the service's settings).
-3. The start command runs `alembic upgrade head` and then the three processes. Check
+3. The start command (`python -m app.all_in_one --migrate`) runs `alembic upgrade head` and then the three processes. Check
    `GET https://<service>.onrender.com/v1/health` returns `200` and the release tag in `version`
    (F11-3).
 4. F11-6: call an endpoint that enqueues a job and check the job ran in the logs, and check the
