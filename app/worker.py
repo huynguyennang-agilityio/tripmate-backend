@@ -2,7 +2,10 @@
 
 Checks the settings, scans the modules, then runs three things in one event loop until SIGTERM:
 
-- the Taskiq worker, which runs the jobs the modules registered and the event handler jobs;
+- the Taskiq worker, which runs the jobs the modules registered and the event handler jobs. A job is
+  acknowledged on the Redis stream only after it ended; on SIGTERM running jobs get
+  `WORKER_STOP_WAIT_SECONDS` to end, so the deploy's stop grace period must be longer, and a job
+  cut off anyway is delivered again to a worker that starts;
 - the outbox publisher, a pass every few seconds (`PUBLISH_SWEEP_SECONDS`), which is also how soon
   an event leaves after its commit;
 - the daily cleanup.
@@ -24,8 +27,10 @@ from app.platform.db import create_engine
 from app.platform.jobs import (
     MAX_ASYNC_JOBS,
     RETRY_SECONDS,
+    WORKER_STOP_WAIT_SECONDS,
     cleanup_loop,
     create_broker,
+    ensure_queue_group,
     sweep_loop,
     wire_broker,
 )
@@ -41,10 +46,12 @@ async def _run_receiver(stop: asyncio.Event, broker: AsyncBroker) -> None:
     """The Taskiq worker; started again when Redis made it fail."""
     while not stop.is_set():
         try:
+            await ensure_queue_group(broker)
             receiver = Receiver(
                 broker,
                 max_async_tasks=MAX_ASYNC_JOBS,
                 propagate_exceptions=False,
+                wait_tasks_timeout=WORKER_STOP_WAIT_SECONDS,
                 run_startup=False,
             )
             await receiver.listen(stop)
@@ -71,7 +78,7 @@ async def run(settings: Settings) -> None:
         await asyncio.gather(
             _run_receiver(stop, broker),
             sweep_loop(stop, engine, redis, broker, registry, observability),
-            cleanup_loop(stop, engine, observability),
+            cleanup_loop(stop, engine, redis, observability),
         )
     finally:
         # Each close runs even when an earlier one fails.

@@ -1,14 +1,16 @@
 """Background work on Taskiq with Redis (EPIC-11 spec, section 2.5).
 
-- The broker (`create_broker`): a Taskiq `ListQueueBroker` on the Redis list `QUEUE_NAME`.
+- The broker (`create_broker`): a Taskiq `RedisStreamBroker` on the Redis stream `QUEUE_NAME`. A
+  consumer group reads it and acknowledges a job only after it ended, so a job whose worker died
+  is delivered again; a failed job is retried with a delay.
 - The outbox publisher (`publish_outbox`): one pass sends the events not published yet, in `id`
   order, to the trip's channel `trip:<trip_id>`, enqueues one job per registered handler, and
   sets `published_at`.
 - Event handlers as jobs (`run_event_handler`): the platform loads the event and calls the
   handler in a transaction of its own. It keeps no record of handled jobs: each handler is
   idempotent itself and re-checks the database (architecture.md, section 10).
-- The scheduler (`scheduler_tick`): runs each registered due-work query and enqueues what is due.
-  It keeps no state: a tick in a new process finds the same work.
+- The scheduler (`scheduler_tick`): runs each registered due-work query and enqueues what is due
+  and not already waiting in the queue. It keeps no state of its own.
 - Daily cleanup (`cleanup`): old idempotency keys and published outbox rows.
 
 Every function is one awaitable pass; the loops that repeat them are `sweep_loop`, `cleanup_loop`,
@@ -30,10 +32,13 @@ from datetime import datetime
 from typing import Any, cast
 
 from redis.asyncio import Redis
+from redis.exceptions import ResponseError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
-from taskiq import AsyncBroker
-from taskiq_redis import ListQueueBroker
+from taskiq import AsyncBroker, TaskiqMessage
+from taskiq.kicker import AsyncKicker
+from taskiq.middlewares.smart_retry_middleware import SmartRetryMiddleware
+from taskiq_redis import RedisStreamBroker
 
 from app.platform.logging import Observability
 from app.platform.modules import EventHandler, Job, Registry
@@ -47,13 +52,37 @@ PUBLISH_SWEEP_SECONDS = 3.0
 CLEANUP_INTERVAL_SECONDS = 24 * 60 * 60
 # Pause before a loop tries again after a pass failed (PostgreSQL or Redis not answering).
 RETRY_SECONDS = 2.0
-# One pass of the publisher or the scheduler ends within this many seconds, answered or not.
+# The Redis work of one publish pass, and one due-work query with its enqueues, end within this
+# many seconds, answered or not.
 PASS_TIMEOUT_SECONDS = 20.0
-# Events one publish pass takes; the next sweep takes the rest.
+# Events one publish pass takes; a full pass is followed by the next at once.
 PUBLISH_BATCH = 500
 # Taskiq jobs that run at once in one worker.
 MAX_ASYNC_JOBS = 10
-
+# The consumer group of the stream; a new group reads the stream from its first entry.
+GROUP_NAME = "tripmate"
+# A job runs at most this long (a `timeout` label of every task); a timeout is a failure.
+JOB_TIMEOUT_SECONDS = 60
+# A failed job is tried this many times in all, waiting `2 s x attempt` (at most 30 s, with jitter).
+JOB_ATTEMPTS = 5
+# An unacknowledged message idle this long (its worker died) goes to another consumer. Longer
+# than a job's timeout, so a running job is never taken over.
+IDLE_TIMEOUT_MS = 300_000
+# SIGTERM waits this long for running jobs; the deploy's stop grace period must be longer.
+WORKER_STOP_WAIT_SECONDS = 20.0
+# Redis: seconds to connect, and to wait for an answer. The wait is longer than the stream
+# read's block (2 s), so a silent connection raises (the receiver restarts) instead of hanging.
+REDIS_CONNECT_TIMEOUT_SECONDS = 2
+REDIS_SOCKET_TIMEOUT_SECONDS = 10
+# Waiting entries one reading of the stream looks at.
+WAITING_LIMIT = 1000
+# The daily cleanup: rows per DELETE, seconds one statement may run or wait for a lock, and the
+# whole run.
+CLEANUP_BATCH = 5000
+CLEANUP_STATEMENT_SECONDS = 30
+CLEANUP_TIMEOUT_SECONDS = 300.0
+# Acknowledged entries stay in the stream this long, then are trimmed.
+STREAM_KEEP_SECONDS = 3600
 
 # Held for one publish pass, so two workers never publish in a different order.
 _PUBLISH_LOCK = 872_190_001
@@ -101,11 +130,75 @@ def job_name(job: Job) -> str:
 # -- The broker ----------------------------------------------------------------------------
 
 
-def create_broker(redis_url: str) -> ListQueueBroker:
-    """The Taskiq broker on Redis. It connects lazily; call `startup()` before kicking."""
-    broker = ListQueueBroker(redis_url, queue_name=QUEUE_NAME)
-    broker.register_task(_handler_task(broker), task_name=HANDLER_TASK_NAME)
+class _BackoffRetryMiddleware(SmartRetryMiddleware):
+    """Retries a failed job after a delay. The failed delivery waits and is acknowledged only
+    after the retry is on the stream, so a worker that dies meanwhile loses nothing."""
+
+    async def on_send(
+        self, kicker: AsyncKicker[Any, Any], message: TaskiqMessage, delay: float
+    ) -> None:
+        await asyncio.sleep(delay)
+        await kicker.kiq(*message.args, **message.kwargs)
+
+
+_JOB_LABELS: dict[str, Any] = {
+    "retry_on_error": True,
+    "max_retries": JOB_ATTEMPTS,
+    "timeout": JOB_TIMEOUT_SECONDS,
+}
+
+
+def create_broker(
+    redis_url: str, *, queue_name: str = QUEUE_NAME, idle_timeout_ms: int = IDLE_TIMEOUT_MS
+) -> RedisStreamBroker:
+    """The Taskiq broker on a Redis stream. It connects lazily; call `startup()` before kicking.
+
+    Its connections time out and keep alive, so a Redis that stops answering makes a call raise
+    instead of hanging.
+    """
+    broker = RedisStreamBroker(
+        redis_url,
+        queue_name=queue_name,
+        consumer_group_name=GROUP_NAME,
+        consumer_id="0",
+        idle_timeout=idle_timeout_ms,
+        max_connection_pool_size=MAX_ASYNC_JOBS + 10,
+        socket_connect_timeout=REDIS_CONNECT_TIMEOUT_SECONDS,
+        socket_timeout=REDIS_SOCKET_TIMEOUT_SECONDS,
+        socket_keepalive=True,
+        health_check_interval=30,
+    )
+    broker.add_middlewares(
+        _BackoffRetryMiddleware(
+            default_retry_count=JOB_ATTEMPTS,
+            default_delay=2,
+            use_jitter=True,
+            use_delay_exponent=True,
+            max_delay_exponent=30,
+        )
+    )
+    broker.register_task(_handler_task(broker), task_name=HANDLER_TASK_NAME, **_JOB_LABELS)
     return broker
+
+
+async def ensure_queue_group(broker: AsyncBroker) -> None:
+    """Make sure the consumer group exists (a deleted stream takes its group with it)."""
+    queue = cast("RedisStreamBroker", broker)
+    async with Redis(connection_pool=queue.connection_pool) as connection:
+        with contextlib.suppress(ResponseError):  # BUSYGROUP: it exists
+            await connection.xgroup_create(queue.queue_name, GROUP_NAME, id="0", mkstream=True)
+
+
+def _checked_handler_names(registry: Registry) -> None:
+    for event_type, handlers in registry.event_handlers.items():
+        for handler in handlers:
+            try:
+                handler_name(handler)
+            except AttributeError:
+                raise TypeError(
+                    f"the event handler of {event_type!r} ({type(handler).__name__}) has no "
+                    "module and qualified name: register a function"
+                ) from None
 
 
 def wire_broker(
@@ -115,7 +208,9 @@ def wire_broker(
     observability: Observability | None = None,
 ) -> None:
     """The worker's set-up: the handler task finds its engine and registry here, and every job a
-    module registered becomes a task of the broker (named `<module>:<function>`)."""
+    module registered becomes a task of the broker (named `<module>:<function>`). A handler that
+    cannot be named stops the start-up."""
+    _checked_handler_names(registry)
     broker.state["tripmate"] = _Wiring(engine, registry, observability)
     for job in registry.jobs:
         _task_for(broker, job, traced=observability)
@@ -158,12 +253,7 @@ def _task_for(broker: AsyncBroker, job: Job, *, traced: Observability | None = N
                 raise
 
     func: Callable[..., Awaitable[object]] = run_job
-    return broker.register_task(func, task_name=name)
-
-
-async def _enqueue(broker: AsyncBroker, task: Any, **kwargs: Any) -> None:
-    # `enqueued_at` lets the worker report the age of the oldest waiting job.
-    await task.kicker().with_labels(enqueued_at=time.time()).kiq(**kwargs)
+    return broker.register_task(func, task_name=name, **_JOB_LABELS)
 
 
 # -- The outbox publisher ------------------------------------------------------------------
@@ -205,14 +295,18 @@ async def publish_outbox(
 
     For each waiting event, in `id` order: the jobs of its handlers are enqueued, the message is
     published on `trip:<trip_id>`, and the event is marked once both are done. When Redis stops
-    answering, the pass marks what it did and raises; the next pass takes the rest. A pass that
-    dies between the send and the mark sends that event again (the client uses `seq`), and a
-    handler job enqueued twice is harmless because handlers re-check the database.
+    answering (or the Redis work takes more than `PASS_TIMEOUT_SECONDS`), the pass marks what it
+    did and raises; the next pass takes the rest. A pass that dies between the send and the mark
+    sends that event again (the client uses `seq`), and a handler job enqueued twice is harmless
+    because handlers re-check the database.
+
+    An event that cannot be turned into a message or a job name (an error of the code, not of
+    Redis) is logged and left unpublished, with the later events of its trip; the other trips go
+    on, and every pass tries it again.
     """
     span = observability.span("outbox publish") if observability else _no_span()
     with span:
-        async with asyncio.timeout(PASS_TIMEOUT_SECONDS):
-            return await _publish_pass(engine, redis, broker, registry)
+        return await _publish_pass(engine, redis, broker, registry)
 
 
 async def _publish_pass(
@@ -227,16 +321,36 @@ async def _publish_pass(
             return 0  # another worker is publishing
         rows = (await session.execute(_WAITING_EVENTS, {"limit": PUBLISH_BATCH})).mappings().all()
         done: list[int] = []
+        blocked_trips: set[uuid.UUID] = set()
         try:
-            task = broker.find_task(HANDLER_TASK_NAME)
-            for row in rows:
-                event = OutboxEvent(**row)
-                for handler in registry.event_handlers.get(event.type, []):
-                    if task is None:
-                        raise RuntimeError("the handler task is not registered")
-                    await _enqueue(broker, task, event_id=event.id, handler=handler_name(handler))
-                await redis.publish(f"trip:{event.trip_id}", _message(event))
-                done.append(event.id)
+            # The timeout covers the Redis work only; the mark and the commit below never wait
+            # on it, so a slow pass is not rolled back and sent again.
+            async with asyncio.timeout(PASS_TIMEOUT_SECONDS):
+                task = broker.find_task(HANDLER_TASK_NAME)
+                for row in rows:
+                    event = OutboxEvent(**row)
+                    if event.trip_id in blocked_trips:
+                        continue  # keep the order of the trip
+                    try:
+                        names = [
+                            handler_name(h) for h in registry.event_handlers.get(event.type, [])
+                        ]
+                        message = _message(event)
+                    except Exception as error:
+                        log.warning(
+                            "Event %s (%s) cannot be published (%s); its trip waits",
+                            event.id,
+                            event.type,
+                            type(error).__name__,
+                        )
+                        blocked_trips.add(event.trip_id)
+                        continue
+                    for name in names:
+                        if task is None:
+                            raise RuntimeError("the handler task is not registered")
+                        await task.kiq(event_id=event.id, handler=name)
+                    await redis.publish(f"trip:{event.trip_id}", message)
+                    done.append(event.id)
         finally:
             if done:
                 await session.execute(_MARK_PUBLISHED, {"ids": done})
@@ -281,7 +395,125 @@ async def run_event_handler(
             raise
 
 
+# -- The queue -----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class QueueState:
+    """What waits in the stream: delivered but not acknowledged, and not yet delivered."""
+
+    depth: int
+    oldest_id: str | None  # the stream ID of the oldest waiting message
+    waiting: list[bytes]  # the data of the waiting messages seen (at most `WAITING_LIMIT`)
+
+    def oldest_age_seconds(self, now: float) -> float:
+        if self.oldest_id is None:
+            return 0.0
+        return max(0.0, now - int(self.oldest_id.split("-")[0]) / 1000)
+
+
+def _text(value: Any) -> str:
+    return value.decode() if isinstance(value, bytes) else str(value)
+
+
+async def _entries(
+    redis: Redis, queue_name: str, low: str, high: str, count: int | None = None
+) -> list[tuple[str, bytes]]:
+    """(ID, `data` field) of the stream entries in a range."""
+    raw: Any = await redis.xrange(queue_name, low, high, count=count)
+    return [(_text(entry_id), fields[b"data"]) for entry_id, fields in raw or []]
+
+
+async def queue_state(redis: Redis, queue_name: str = QUEUE_NAME) -> QueueState:
+    """Read the stream: `XINFO GROUPS` and `XPENDING` of the group, and the entries after the
+    last one delivered. Without the group (nothing has read yet), every entry waits."""
+    last_delivered = "0-0"
+    pending_count = 0
+    pending_oldest: str | None = None
+    ids: list[str] = []
+    try:
+        for group in await redis.xinfo_groups(queue_name):
+            if _text(group["name"]) == GROUP_NAME:
+                last_delivered = _text(group["last-delivered-id"])
+                pending_count = int(group["pending"])
+        if pending_count:
+            summary = await redis.xpending(queue_name, GROUP_NAME)
+            pending_oldest = _text(summary["min"])
+            for entry in await redis.xpending_range(
+                queue_name, GROUP_NAME, min="-", max="+", count=WAITING_LIMIT
+            ):
+                ids.append(_text(entry["message_id"]))
+    except ResponseError:  # no stream yet
+        return QueueState(0, None, [])
+    waiting: list[bytes] = []
+    for entry_id in ids:
+        waiting += [data for _id, data in await _entries(redis, queue_name, entry_id, entry_id)]
+    undelivered = await _entries(redis, queue_name, f"({last_delivered}", "+", WAITING_LIMIT)
+    waiting += [data for _id, data in undelivered]
+    oldest = pending_oldest or (undelivered[0][0] if undelivered else None)
+    return QueueState(pending_count + len(undelivered), oldest, waiting)
+
+
+async def requeue_stale(broker: AsyncBroker) -> int:
+    """Put the messages whose worker died on the stream again; returns how many.
+
+    A message delivered but not acknowledged for `idle_timeout` (longer than a job's timeout)
+    belongs to a worker that died. Taskiq reclaims such messages only while new ones arrive, so
+    in a quiet system the worker does this itself: the message is added again and the old
+    delivery acknowledged. The job may run twice; jobs re-check the database.
+    """
+    queue = cast("RedisStreamBroker", broker)
+    async with Redis(connection_pool=queue.connection_pool) as connection:
+        claimed: Any = await connection.xautoclaim(
+            queue.queue_name,
+            GROUP_NAME,
+            "requeue",
+            min_idle_time=queue.idle_timeout,
+            start_id="0-0",
+            count=100,
+        )
+        moved = 0
+        for entry_id, fields in claimed[1] or []:
+            if fields is not None:
+                await connection.xadd(queue.queue_name, {b"data": fields[b"data"]})
+                moved += 1
+            await connection.xack(queue.queue_name, GROUP_NAME, entry_id)
+        return moved
+
+
+async def report_queue_state(redis: Redis, observability: Observability) -> None:
+    """Feed `tripmate.queue.depth` and `tripmate.job.age` from the stream."""
+    state = await queue_state(redis)
+    observability.set_queue_state(state.depth, state.oldest_age_seconds(time.time()))
+
+
+async def trim_queue(redis: Redis, queue_name: str = QUEUE_NAME) -> None:
+    """Drop the acknowledged entries older than `STREAM_KEEP_SECONDS`; waiting ones stay."""
+    now_ms = int(time.time() * 1000)
+    threshold = now_ms - STREAM_KEEP_SECONDS * 1000
+    state = await queue_state(redis, queue_name)
+    if state.oldest_id is not None:
+        threshold = min(threshold, int(state.oldest_id.split("-")[0]))
+    if threshold > 0:
+        await redis.xtrim(queue_name, minid=f"{threshold}-0", approximate=True)
+
+
 # -- The scheduler -------------------------------------------------------------------------
+
+
+def _item_key(task_name: str, kwargs: dict[str, Any]) -> tuple[str, str]:
+    return task_name, json.dumps(kwargs, sort_keys=True, default=str)
+
+
+async def _waiting_items(broker: AsyncBroker) -> set[tuple[str, str]]:
+    queue = cast("RedisStreamBroker", broker)
+    async with Redis(connection_pool=queue.connection_pool) as connection:
+        state = await queue_state(connection, queue.queue_name)
+    items: set[tuple[str, str]] = set()
+    for data in state.waiting:
+        message = json.loads(data)
+        items.add(_item_key(message["task_name"], message["kwargs"]))
+    return items
 
 
 async def scheduler_tick(
@@ -293,55 +525,63 @@ async def scheduler_tick(
 ) -> int:
     """One tick: run each due-work query and enqueue one message per `DueJob`; returns how many.
 
-    A query that fails is logged and skipped; the next tick asks again."""
+    An item already waiting in the queue (same job and kwargs, not yet finished) is not enqueued
+    again, so a stopped worker does not pile up a copy per tick. Each query has its own timeout; a
+    query that fails is logged by its name and skipped, and the others still run."""
     span = observability.span("scheduler tick") if observability else _no_span()
     enqueued = 0
     with span:
-        async with asyncio.timeout(PASS_TIMEOUT_SECONDS):
-            for query in registry.due_work:
-                async with AsyncSession(engine) as session:
-                    due: list[DueJob] = cast("list[DueJob]", await query(session))
-                for item in due:
-                    await _enqueue(broker, _task_for(broker, item.job), **item.kwargs)
-                    enqueued += 1
+        waiting = await _waiting_items(broker)
+        for query in registry.due_work:
+            try:
+                async with asyncio.timeout(PASS_TIMEOUT_SECONDS):
+                    async with AsyncSession(engine) as session:
+                        due = cast("list[DueJob]", await query(session))
+                    for item in due:
+                        key = _item_key(job_name(item.job), item.kwargs)
+                        if key in waiting:
+                            continue
+                        await _task_for(broker, item.job).kiq(**item.kwargs)
+                        waiting.add(key)
+                        enqueued += 1
+            except Exception as error:
+                name = getattr(query, "__qualname__", type(query).__name__)
+                log.warning(
+                    "Due-work query %s failed (%s); the tick goes on", name, type(error).__name__
+                )
     return enqueued
 
 
 # -- Cleanup -------------------------------------------------------------------------------
 
+_CLEANUP_STATEMENTS = (
+    "DELETE FROM idempotency_keys WHERE id IN ("
+    "SELECT id FROM idempotency_keys WHERE created_at < now() - interval '24 hours' "
+    "ORDER BY id LIMIT :limit)",
+    "DELETE FROM outbox_events WHERE id IN ("
+    "SELECT id FROM outbox_events WHERE published_at IS NOT NULL "
+    "AND created_at < now() - interval '7 days' ORDER BY id LIMIT :limit)",
+)
+
 
 async def cleanup(engine: AsyncEngine, *, observability: Observability | None = None) -> None:
-    """The daily cleanup once (data-model.md, sections 6.2 and 6.3)."""
+    """The daily cleanup once (data-model.md, sections 6.2 and 6.3), in batches of
+    `CLEANUP_BATCH` rows, each in its own short transaction; a statement waits at most
+    `CLEANUP_STATEMENT_SECONDS` for a lock or to run, and the whole run ends within
+    `CLEANUP_TIMEOUT_SECONDS`."""
     span = observability.span("cleanup") if observability else _no_span()
     with span:
-        async with engine.begin() as connection:
-            await connection.execute(
-                text("DELETE FROM idempotency_keys WHERE created_at < now() - interval '24 hours'")
-            )
-            await connection.execute(
-                text(
-                    "DELETE FROM outbox_events WHERE published_at IS NOT NULL "
-                    "AND created_at < now() - interval '7 days'"
-                )
-            )
-
-
-# -- Queue gauges --------------------------------------------------------------------------
-
-
-async def report_queue_state(redis: Redis, observability: Observability) -> None:
-    """Feed `tripmate.queue.depth` and `tripmate.job.age` from the Taskiq list."""
-    depth = int(await redis.llen(QUEUE_NAME))
-    age = 0.0
-    if depth:
-        oldest = await redis.lindex(QUEUE_NAME, -1)  # LPUSH puts the oldest last
-        if oldest is not None:
-            try:
-                labels = json.loads(oldest).get("labels", {})
-                age = max(0.0, time.time() - float(labels["enqueued_at"]))
-            except (ValueError, KeyError, TypeError, AttributeError):
-                age = 0.0
-    observability.set_queue_state(depth, age)
+        async with asyncio.timeout(CLEANUP_TIMEOUT_SECONDS):
+            for statement in _CLEANUP_STATEMENTS:
+                while True:
+                    async with engine.begin() as connection:
+                        for setting in ("lock_timeout", "statement_timeout"):
+                            await connection.execute(
+                                text(f"SET LOCAL {setting} = '{CLEANUP_STATEMENT_SECONDS}s'")
+                            )
+                        result = await connection.execute(text(statement), {"limit": CLEANUP_BATCH})
+                    if result.rowcount < CLEANUP_BATCH:
+                        break
 
 
 # -- The loops the processes run -----------------------------------------------------------
@@ -367,6 +607,17 @@ async def _repeat(
             await asyncio.wait_for(stop.wait(), timeout=delay)
 
 
+async def _report(redis: Redis, observability: Observability | None) -> None:
+    """Feed the queue gauges; with Redis not answering they read nothing (a gap), not the last
+    values."""
+    if observability is None:
+        return
+    try:
+        await report_queue_state(redis, observability)
+    except Exception:
+        observability.clear_queue_state()
+
+
 async def sweep_loop(
     stop: asyncio.Event,
     engine: AsyncEngine,
@@ -375,41 +626,52 @@ async def sweep_loop(
     registry: Registry,
     observability: Observability | None = None,
 ) -> None:
-    """The publisher: a pass every `PUBLISH_SWEEP_SECONDS`, which is also the delay after a commit."""
+    """The publisher: a pass every `PUBLISH_SWEEP_SECONDS` (which is also how soon an event leaves
+    after its commit), and the next pass at once after a full one."""
 
     async def work() -> None:
+        with contextlib.suppress(Exception):  # Redis not answering: the pass below says so
+            await requeue_stale(broker)
         try:
-            await publish_outbox(engine, redis, broker, registry, observability=observability)
+            while (
+                await publish_outbox(engine, redis, broker, registry, observability=observability)
+                >= PUBLISH_BATCH
+            ):
+                pass
         finally:
-            if observability is not None:
-                # No reading this time when Redis does not answer.
-                with contextlib.suppress(Exception):
-                    await report_queue_state(redis, observability)
+            await _report(redis, observability)
 
     await _repeat(stop, PUBLISH_SWEEP_SECONDS, "Outbox publishing", work)
 
 
 async def cleanup_loop(
-    stop: asyncio.Event, engine: AsyncEngine, observability: Observability | None = None
+    stop: asyncio.Event,
+    engine: AsyncEngine,
+    redis: Redis,
+    observability: Observability | None = None,
 ) -> None:
-    await _repeat(
-        stop,
-        CLEANUP_INTERVAL_SECONDS,
-        "Cleanup",
-        lambda: cleanup(engine, observability=observability),
-    )
+    async def work() -> None:
+        await cleanup(engine, observability=observability)
+        await trim_queue(redis)
+
+    await _repeat(stop, CLEANUP_INTERVAL_SECONDS, "Cleanup", work)
 
 
 async def tick_loop(
     stop: asyncio.Event,
     engine: AsyncEngine,
+    redis: Redis,
     broker: AsyncBroker,
     registry: Registry,
     observability: Observability | None = None,
 ) -> None:
-    await _repeat(
-        stop,
-        SCHEDULER_TICK_SECONDS,
-        "Scheduler tick",
-        lambda: scheduler_tick(engine, broker, registry, observability=observability),
-    )
+    """The scheduler: a tick every `SCHEDULER_TICK_SECONDS`. It also feeds the queue gauges, so
+    they read the queue when every worker is down."""
+
+    async def work() -> None:
+        try:
+            await scheduler_tick(engine, broker, registry, observability=observability)
+        finally:
+            await _report(redis, observability)
+
+    await _repeat(stop, SCHEDULER_TICK_SECONDS, "Scheduler tick", work)

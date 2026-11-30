@@ -29,7 +29,7 @@ async def run(settings: Settings) -> None:
     observability.start(engine, redis)
     try:
         await broker.startup()
-        await tick_loop(stop, engine, broker, registry, observability)
+        await tick_loop(stop, engine, redis, broker, registry, observability)
     finally:
         try:
             await broker.shutdown()
