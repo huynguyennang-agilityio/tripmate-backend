@@ -77,6 +77,9 @@ plugins = ["pydantic.mypy"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+# tests/e2e runs against the compose stack (CI job `e2e-smoke`): left out of `pytest tests`, but
+# `pytest tests/e2e` still collects it, since a folder named on the command line is always read.
+norecursedirs = ["e2e"]
 
 # Mutation testing of the rule files (flowchecks.mutation runs `mutmut run` from here).
 [tool.mutmut]
