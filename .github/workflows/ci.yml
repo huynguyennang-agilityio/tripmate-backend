@@ -1,6 +1,6 @@
 # Backend CI (EPIC-11 spec, section 2.9). Each job is one required check on `main`;
 # the job `name` is the check's name, so keep the names stable.
-# Checks of later cards (F5, F11, F14) join in their own cards.
+# Checks of later cards (F5, F14) join in their own cards.
 name: CI
 
 on:
@@ -112,7 +112,8 @@ jobs:
           version: "0.13.7"
       - run: uv sync
       - name: Integration and API tests
-        # Everything outside tests/unit, so a new test directory runs in CI.
+        # Everything outside tests/unit, so a new test directory runs in CI. tests/e2e is left
+        # out by `norecursedirs` in pyproject.toml; the job `e2e-smoke` runs it.
         run: uv run pytest tests --ignore=tests/unit -q --junitxml=junit-integration.xml
       - name: Keep the JUnit report
         if: ${{ !cancelled() }}
@@ -410,3 +411,36 @@ jobs:
           persist-credentials: false
       - name: Build the image (no push)
         run: docker build --tag tripmate-backend:ci .
+      - name: Import every entry point inside the image
+        # `uv sync --no-dev` leaves the dev group out: a dependency that is only there makes
+        # every process crash at start-up. Importing starts nothing and needs no setting.
+        run: >-
+          docker run --rm tripmate-backend:ci
+          python -c "import app.main, app.worker, app.scheduler, app.seed, app.all_in_one"
+
+  e2e-smoke:
+    name: e2e-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.7"
+      - run: uv sync
+      - name: Build the image and start the whole stack
+        # Waits until postgres, redis, and the api are healthy and migrate and seed ended with 0.
+        # The release version is what the test reads back from the api container.
+        env:
+          RELEASE_VERSION: e2e-${{ github.sha }}
+        run: docker compose up --build --wait --wait-timeout 300
+      - name: Smoke tests against the stack
+        run: uv run pytest tests/e2e -q
+      - name: Logs of the stack
+        if: ${{ failure() }}
+        run: docker compose logs --no-color
+      - name: Stop the stack
+        if: ${{ always() }}
+        run: docker compose down --volumes

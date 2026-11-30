@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import re
 import sys
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import unquote, urlsplit
 
 from cryptography.exceptions import UnsupportedAlgorithm
@@ -40,10 +40,27 @@ SETTING_NAMES = {
     "SENTRY_DSN": "sentry_dsn",
     "OTEL_EXPORTER_OTLP_ENDPOINT": "otel_exporter_otlp_endpoint",
     "OTEL_EXPORTER_OTLP_HEADERS": "otel_exporter_otlp_headers",
+    "APP_ENV": "app_env",
+    "DATABASE_POOL_SIZE": "database_pool_size",
+    "DATABASE_MAX_OVERFLOW": "database_max_overflow",
 }
+
+# `APP_ENV=production` makes these four required (EPIC-11 spec, section 2.7); locally and in
+# tests they stay optional.
+PRODUCTION_REQUIRED = (
+    "SENTRY_DSN",
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "ACCESS_TOKEN_PUBLIC_KEYS",
+)
 
 DEFAULT_PORT = 8000
 DEFAULT_RATE_LIMIT_PER_MINUTE = 300
+# Connections one process keeps open, and may open on top of those under load. Each process
+# (API, worker, scheduler) has its own pool: 5 + 10 each is far above Supabase's free session
+# pooler (about 15 clients for the three processes), so `render.yaml` sets 3 and 2.
+DEFAULT_DATABASE_POOL_SIZE = 5
+DEFAULT_DATABASE_MAX_OVERFLOW = 10
 
 # The SSL modes asyncpg takes in its `ssl` parameter, named as libpq's `sslmode`.
 SSL_MODES = frozenset({"disable", "allow", "prefer", "require", "verify-ca", "verify-full"})
@@ -184,6 +201,12 @@ class Settings(BaseModel):
     sentry_dsn: SecretStr | None = None
     otel_exporter_otlp_endpoint: str | None = None
     otel_exporter_otlp_headers: SecretStr | None = None
+    # `local` (default) or `production`; `production` requires the four settings of
+    # `PRODUCTION_REQUIRED`, which `load_settings` checks (EPIC-11 spec, section 2.7).
+    app_env: Literal["local", "production"] = "local"
+    # The size of each process's connection pool (see DEFAULT_DATABASE_POOL_SIZE).
+    database_pool_size: Annotated[int, Field(ge=1)] = DEFAULT_DATABASE_POOL_SIZE
+    database_max_overflow: Annotated[int, Field(ge=0)] = DEFAULT_DATABASE_MAX_OVERFLOW
 
     @field_validator("access_token_public_keys", mode="before")
     @classmethod
@@ -244,10 +267,22 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
     """Read and check the settings. Raises SettingsError naming each wrong setting."""
     source = os.environ if environ is None else environ
     values = {field: source[name] for name, field in SETTING_NAMES.items() if source.get(name)}
+    problems: list[str] = []
+    settings: Settings | None = None
     try:
-        return Settings.model_validate(values)
+        settings = Settings.model_validate(values)
     except ValidationError as error:
-        raise SettingsError([_problem(e) for e in error.errors(include_input=False)]) from None
+        problems = [_problem(e) for e in error.errors(include_input=False)]
+    if values.get("app_env") == "production":
+        # By name only, together with every other problem.
+        problems += [
+            f"{name} is missing (APP_ENV=production)"
+            for name in PRODUCTION_REQUIRED
+            if not source.get(name)
+        ]
+    if problems or settings is None:
+        raise SettingsError(problems)
+    return settings
 
 
 def load_settings_or_exit() -> Settings:

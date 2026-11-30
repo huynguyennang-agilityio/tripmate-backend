@@ -47,7 +47,11 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # The only place the secret addresses are unwrapped.
-        engine = create_engine(settings.database_url.get_secret_value())
+        engine = create_engine(
+            settings.database_url.get_secret_value(),
+            pool_size=settings.database_pool_size,
+            max_overflow=settings.database_max_overflow,
+        )
         redis = create_redis(settings.redis_url.get_secret_value())
         app.state.resources = health.Resources(settings.release_version, engine, redis)
         install_sessions(app, engine)

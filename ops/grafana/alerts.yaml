@@ -1,0 +1,205 @@
+# Alert rules of EPIC-11 spec, section 2.6, for Grafana Cloud (card F11). The product owner imports
+# them by hand; see ops/README.md. Metric names are the ones the backend pushes with
+# OpenTelemetry (app/platform/logging.py: http.server.request.duration in seconds,
+# tripmate.job.age in seconds, tripmate.outbox.waiting; tripmate.queue.depth is not alerted on),
+# as Grafana Cloud's Prometheus stores them. Check the names in Explore after the first push; if
+# Grafana spells one differently, change it in `expr` here and re-import.
+#
+# Timing: a rule fires when its window says so, so the error-rate, job-age, and outbox rules have
+# `for: 0s` (the window of the expression is the wait: 5 minutes of rate, a job older than 300 s,
+# an outbox row waiting for 10 minutes by `min_over_time[10m]`). The latency rule keeps `for: 5m`.
+#
+# `grafanacloud-prom` is the UID of the default Prometheus data source of a Grafana Cloud stack.
+# The free web instance sleeps when idle and then sends no metric, so "no data" and errors do not
+# fire an alert. No contact point is set: the default policy of the stack decides who is told.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: tripmate-backend
+    folder: TripMate
+    interval: 1m
+    rules:
+      - uid: tripmate-p95-latency
+        title: P95 latency over 500 ms
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: OK
+        annotations:
+          summary: "The 95th percentile of request latency over the last 5 minutes is above 500 ms (PRD section 8)."
+        labels:
+          service: tripmate-backend
+          severity: page
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: grafanacloud-prom
+            model:
+              refId: A
+              instant: true
+              range: false
+              expr: 'histogram_quantile(0.95, sum by (le) (rate(http_server_request_duration_seconds_bucket[5m])))'
+          - refId: B
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              reducer: last
+              settings: {mode: dropNN}
+          - refId: C
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: B
+              conditions:
+                - evaluator: {type: gt, params: [0.5]}
+      - uid: tripmate-error-rate
+        title: Error rate over 5 percent
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: OK
+        annotations:
+          summary: "More than 5 percent of the requests of the last 5 minutes answered with a 5xx status."
+        labels:
+          service: tripmate-backend
+          severity: page
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: grafanacloud-prom
+            model:
+              refId: A
+              instant: true
+              range: false
+              expr: 'sum(rate(http_server_request_duration_seconds_count{http_response_status_code=~"5.."}[5m])) / sum(rate(http_server_request_duration_seconds_count[5m]))'
+          - refId: B
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              reducer: last
+              settings: {mode: dropNN}
+          - refId: C
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: B
+              conditions:
+                - evaluator: {type: gt, params: [0.05]}
+      - uid: tripmate-job-age
+        title: Oldest waiting job older than 5 minutes
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: OK
+        annotations:
+          summary: "The oldest job waiting in the queue is older than 5 minutes: the worker is stuck or behind."
+        labels:
+          service: tripmate-backend
+          severity: page
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: grafanacloud-prom
+            model:
+              refId: A
+              instant: true
+              range: false
+              expr: 'max(tripmate_job_age_seconds)'
+          - refId: B
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              reducer: last
+              settings: {mode: dropNN}
+          - refId: C
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: B
+              conditions:
+                - evaluator: {type: gt, params: [300]}
+      - uid: tripmate-outbox-not-draining
+        title: Outbox not draining
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: OK
+        annotations:
+          summary: "For 10 minutes there was always at least one outbox row not published: the publisher in the worker is not draining it."
+        labels:
+          service: tripmate-backend
+          severity: page
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: grafanacloud-prom
+            model:
+              refId: A
+              instant: true
+              range: false
+              expr: 'min_over_time(tripmate_outbox_waiting[10m])'
+          - refId: B
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              reducer: last
+              settings: {mode: dropNN}
+          - refId: C
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: B
+              conditions:
+                - evaluator: {type: gt, params: [0]}
