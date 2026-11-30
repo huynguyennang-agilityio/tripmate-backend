@@ -13,6 +13,10 @@ after the signal is killed. The worker needs up to 20 s for its running jobs
 (`WORKER_STOP_WAIT_SECONDS`), so this grace sits between that and the platform's stop delay
 (Render waits 30 s after SIGTERM, and the free plan cannot change it).
 
+With `--migrate` it first runs `python -m alembic upgrade head` and starts nothing when that
+fails, exiting with its code: Render's start command is then `python -m app.all_in_one --migrate`,
+one plain command with no shell quoting (Render does not pass a quoted `sh -c "..."` through).
+
 It reads no setting itself; each process checks its own.
 """
 
@@ -34,6 +38,7 @@ COMMANDS: dict[str, tuple[str, ...]] = {
 # worker's 20 s wait for running jobs fits inside it.
 STOP_GRACE_SECONDS = 25.0
 POLL_SECONDS = 0.2
+MIGRATE = ("-m", "alembic", "upgrade", "head")
 
 
 def _terminate(processes: dict[str, subprocess.Popen[bytes]]) -> None:
@@ -56,8 +61,25 @@ def _wait_for_all(processes: dict[str, subprocess.Popen[bytes]], grace: float) -
         process.wait()
 
 
-def run(commands: dict[str, Sequence[str]] | None = None, grace: float | None = None) -> int:
-    """Run the processes until one exits or a stop signal comes; the launcher's exit code."""
+def first_steps(argv: Sequence[str]) -> list[tuple[str, ...]]:
+    """The one-shot commands to run before the processes: the migrations with `--migrate`."""
+    return [(sys.executable, *MIGRATE)] if "--migrate" in argv else []
+
+
+def run(
+    commands: dict[str, Sequence[str]] | None = None,
+    grace: float | None = None,
+    first: Sequence[Sequence[str]] = (),
+) -> int:
+    """Run `first` one by one, then the processes until one exits or a stop signal comes.
+
+    A first step that fails ends the launcher with its code before any process starts.
+    """
+    for step in first:
+        code = subprocess.call(list(step))  # noqa: S603
+        if code != 0:
+            print(f"all_in_one: {' '.join(step[1:])} exited with code {code}", file=sys.stderr)
+            return code
     commands = commands or {name: (sys.executable, *args) for name, args in COMMANDS.items()}
     grace = STOP_GRACE_SECONDS if grace is None else grace
     stop_signal: list[int] = []
@@ -94,7 +116,7 @@ def run(commands: dict[str, Sequence[str]] | None = None, grace: float | None = 
 
 
 def main() -> None:
-    sys.exit(run())
+    sys.exit(run(first=first_steps(sys.argv[1:])))
 
 
 if __name__ == "__main__":

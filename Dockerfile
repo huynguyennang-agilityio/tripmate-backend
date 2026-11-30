@@ -4,7 +4,7 @@
 # Scheduler: python -m app.scheduler
 # Migrations: python -m alembic upgrade head
 # Seed:      python -m app.seed
-# All three in one container (production until the beta): python -m app.all_in_one
+# All three in one container (production until the beta): python -m app.all_in_one --migrate
 FROM python:3.13-slim
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.7 /uv /bin/uv
