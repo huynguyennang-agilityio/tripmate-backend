@@ -137,7 +137,7 @@ tripmate-backend/
 │   └── settings.json         Registers the hooks for every machine
 ├── tasks/                    EPIC-11.md (the cards) and EPIC-11-notes/ (review round 2)
 ├── docker/postgres-init/     Creates the tripmate_test database on first start
-├── compose.yaml              Local PostgreSQL 16 and Redis 7
+├── compose.yaml              The whole local stack: PostgreSQL 16, Redis 7, migrate, seed, API, worker, scheduler
 ├── Dockerfile                The one image for the three processes
 ├── alembic.ini               Alembic configuration
 ├── pyproject.toml            Dependencies and tool settings (ruff, mypy, pytest, mutmut, import-linter)
@@ -213,7 +213,7 @@ Third-party actions are pinned to a full commit SHA with the version in a commen
 uv sync
 
 # 3. Start PostgreSQL and Redis (use POSTGRES_HOST_PORT=5433 when 5432 is taken)
-docker compose up -d
+docker compose up -d postgres redis
 
 # 4. Run the tests (the database name must end in _test)
 TEST_DATABASE_URL=postgresql+asyncpg://tripmate@127.0.0.1:5432/tripmate_test \

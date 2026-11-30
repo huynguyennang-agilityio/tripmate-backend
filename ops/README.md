@@ -1,0 +1,96 @@
+# Operations until the beta
+
+What the product owner does by hand for production (EPIC-11 spec, sections 2.6 and 2.8,
+ADR-0008). Production is one free Render web service that runs the API, the worker, and the
+scheduler from the backend image (`render.yaml`), Render's free Key Value, and a Supabase
+free project for PostgreSQL. This file holds no secret; every value below is set on Render or
+Supabase, never committed.
+
+## Import the alerts into Grafana Cloud (F11-3)
+
+The four alerts of spec 2.6 are in `ops/grafana/alerts.yaml`: P95 latency over 500 ms, error rate
+over 5 percent, the oldest waiting job older than 5 minutes, and the outbox not draining for 10
+minutes.
+
+1. Make sure the backend pushes metrics: `OTEL_EXPORTER_OTLP_ENDPOINT` and
+   `OTEL_EXPORTER_OTLP_HEADERS` are set on Render.
+2. In Grafana Cloud, open Explore on the Prometheus data source and check that
+   `http_server_request_duration_seconds_count`, `tripmate_job_age_seconds`, and
+   `tripmate_outbox_waiting` exist. If a name differs, edit `expr` in the file.
+3. Import the rules, either way:
+   - the alerting API: `POST /api/v1/provisioning/alert-rules` once per rule (a service account
+     token with the alerting provisioning role), or
+   - Alerting > Alert rules > New alert rule > Import (the file's format is Grafana's file
+     provisioning format).
+4. The data source UID in the file is `grafanacloud-prom`; change it if your stack's differs.
+5. Add a contact point and a notification policy that tells you; the file sets none.
+6. Check: Alerting > Alert rules shows the four rules in the folder `TripMate`.
+
+## Set DATABASE_URL on Render to the Supabase session pooler (F11-2 to F11-6 need it)
+
+1. In Supabase (project in Singapore), Connect > Session pooler: copy the connection string (host
+   `...pooler.supabase.com`, port **5432**, user `postgres.<project ref>`). Do not use the
+   direct connection (IPv6 only) or the transaction pooler (port 6543).
+2. Change its scheme to `postgresql+asyncpg://` and keep the password in it.
+3. On Render, service `tripmate-backend`, Environment: set `DATABASE_URL` to it. The blueprint
+   declares it with `sync: false`, so Render asks for it when the blueprint is created and never
+   stores it in the repository.
+4. Also set `ACCESS_TOKEN_PUBLIC_KEYS`, and `SENTRY_DSN` and the two `OTEL_*` settings when
+   you use them.
+
+## Deploy a release (F11-2, F11-3, F11-6)
+
+1. Tag the commit on `main` with a tag that starts with `v` (for example `v0.1.0`) and push the
+   tag. The workflow `Release image` publishes `ghcr.io/huynguyennang-agilityio/tripmate-backend`
+   with the tags `v0.1.0` and the commit's SHA. Check the package page lists both (F11-2).
+   The first time, make the package public (Package settings > Change visibility), or give Render
+   registry credentials for ghcr.io.
+2. Set the image tag in `render.yaml` to the new tag, merge, and let Render deploy it (or set the
+   tag in the service's settings).
+3. The start command runs `alembic upgrade head` and then the three processes. Check
+   `GET https://<service>.onrender.com/v1/health` returns `200` and the release tag in `version`
+   (F11-3).
+4. F11-6: call an endpoint that enqueues a job and check the job ran in the logs, and check the
+   scheduler's tick in the logs (one line a minute at most).
+
+## A deploy whose migration fails (F11-4)
+
+The migration runs before the processes. When it fails the container exits, the new instance never
+passes `/v1/health`, and Render keeps serving the previous instance. To check: deploy a tag whose
+migration fails against a copy of the database, and see in Render that the deploy is marked failed
+while the previous version still answers `/v1/health`. Take a `pg_dump` before a migration that
+changes data (below).
+
+## Roll back (F11-5)
+
+Redeploy the previous image: on Render, Manual Deploy > Deploy an existing image tag, or set the
+previous tag in `render.yaml`. The image carries its own release version, so `/v1/health` then
+returns the previous tag. A migration is not undone; roll back only to an image that works with
+the current schema, or restore a dump.
+
+## Weekly pg_dump
+
+The Supabase free plan keeps no backup. At least once a week, and before a migration that changes
+data, run from your machine (the session pooler string, with `postgresql://`, not `+asyncpg`):
+
+```text
+pg_dump "$SUPABASE_SESSION_POOLER_URL" --format=custom --file tripmate-$(date +%F).dump
+```
+
+Keep the file outside Supabase (for example your own disk or a private cloud drive), never in the
+repository. Restore into an empty database with `pg_restore --dbname "$TARGET_URL" --no-owner
+tripmate-<date>.dump`.
+
+## A paused Supabase project
+
+Supabase pauses a free project after about a week with no activity, and the health check
+answers `503` until it is back. In the Supabase dashboard open the project and press Restore
+project; the data is kept. When it is back, the service recovers by itself (the connections
+reconnect); if it does not, restart the service on Render.
+
+## Things to know
+
+- The free web service sleeps when idle, and the worker and scheduler sleep with it; the first
+  request after a pause is slow and a job waits until the instance wakes.
+- Free Key Value loses its data when Render restarts it; nothing is lost for good, since the
+  outbox and due work live in PostgreSQL.

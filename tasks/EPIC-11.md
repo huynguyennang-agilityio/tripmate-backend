@@ -861,10 +861,10 @@ None.
 
 **Scope**
 
-- First: check that Render's free Postgres plan can hold the data until the beta; if it cannot, stop and ask the product owner.
+- First: check that Render's free Postgres plan can hold the data until the beta; it cannot (it is deleted about six weeks after it is created), so until the beta PostgreSQL is a Supabase free project reached through its session pooler (ADR-0008).
 - `compose.yaml` runs the whole stack (API, worker, scheduler from the image, PostgreSQL, Redis) with seed data; the end-to-end smoke set runs against it in CI.
 - The image published to GitHub Container Registry for every release tag.
-- `render.yaml` for production until the beta: one web instance on the free plan running the three processes, free Postgres and Key Value plans, migrations as the pre-deploy step.
+- `render.yaml` for production until the beta: one web instance on the free plan running the three processes, the free Key Value plan, no database (`DATABASE_URL` points at Supabase), migrations in the start command before the three processes.
 - The alerts of 2.6 in Grafana Cloud: P95 latency over 500 ms, error rate, job age over 5 minutes, outbox not draining.
 
 **Leaves out**
@@ -875,7 +875,7 @@ None.
 
 **Done when**
 
-2.8: `compose.yaml` runs the whole stack with seed data; the image is published for every release tag; `render.yaml` for production until the beta (one instance, free database plans) with migrations as the pre-deploy step; the alerts of 2.6
+2.8: `compose.yaml` runs the whole stack with seed data; the image is published for every release tag; `render.yaml` for production until the beta (one instance, free Key Value, Supabase PostgreSQL) with migrations in the start command; the alerts of 2.6
 
 **Test cases**
 

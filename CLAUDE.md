@@ -26,8 +26,8 @@ several machines".
 
 - Python 3.13 and [uv](https://docs.astral.sh/uv/).
 - `uv sync` installs every dependency from `uv.lock`.
-- The tests need a real PostgreSQL and Redis: `docker compose up -d`
-  (`compose.yaml` runs only these two), or your own.
+- The tests need a real PostgreSQL and Redis: `docker compose up -d postgres redis`
+  (`compose.yaml` also runs the whole stack, see "Commands"), or your own.
 - When a PostgreSQL already runs on port 5432 (as on Mac 1), start it
   with another host port, for example
   `POSTGRES_HOST_PORT=5433 docker compose up -d`, and use that port in
@@ -45,7 +45,11 @@ several machines".
 | Lint and format | `uv run ruff check .` and `uv run ruff format --check .` |
 | Types | `uv run mypy app flowchecks` |
 | Module boundaries | `uv run lint-imports` |
-| Local PostgreSQL and Redis | `docker compose up -d` |
+| Local PostgreSQL and Redis only | `docker compose up -d postgres redis` |
+| The whole stack (PostgreSQL, Redis, `migrate`, `seed`, then the API on `127.0.0.1:8000`, the worker, and the scheduler, from the image built from the `Dockerfile`) | `docker compose up --build --wait` (`RELEASE_VERSION` sets the version `/v1/health` returns, `local` by default) |
+| Seed data | `python -m app.seed` (compose runs it after the migrations; each module registers its seed with `registry.add_seed(seed)`, an idempotent `async def seed(session)` that never commits; with the stack up it is `docker compose run --rm seed`) |
+| Smoke tests against the running stack | `uv run pytest tests/e2e -q` (left out of `pytest tests`; needs the stack up, CI job `e2e-smoke`) |
+| The three processes in one container (production until the beta) | `python -m app.all_in_one` |
 | One process, from the repository root | `python -m app.main`, `python -m app.worker`, `python -m app.scheduler` (the image's default command is the API) |
 
 The tests are not safe to run in parallel. A test that needs PostgreSQL
@@ -63,7 +67,7 @@ every push to `main`. Each job is a check that is required on `main`
 | `lint` | `ruff check .` and `ruff format --check .` |
 | `types` | `mypy app flowchecks` |
 | `unit` | `pytest tests/unit` (unit and property tests) |
-| `integration` | `pytest tests --ignore=tests/unit` (everything but the unit tests) against PostgreSQL 16 and Redis 7 service containers |
+| `integration` | `pytest tests --ignore=tests/unit` (everything but the unit tests, and `tests/e2e`, which `norecursedirs` leaves out) against PostgreSQL 16 and Redis 7 service containers |
 | `requirements` | after `unit` and `integration` (it runs even when one failed, but not when the run was cancelled, and fails when a JUnit artifact is missing): `flowchecks.requirements` reads the JUnit XML both jobs write, keeps `requirements-report.md` and `.json` as an artifact, and writes the job summary |
 | `imports` | `lint-imports` |
 | `error-codes` | `python -m app.platform.error_codes` lists the codes; `flowchecks.error_codes --translations <dir> --codes <file>` checks that every error code a module registers (`registry.add_error_codes`) or the platform returns (`PLATFORM_ERROR_CODES`) has text in `en` and `vi` in the `translations` folder of `tripmate-contracts`, checked out at the commit in `contracts-ref` (the job fails unless the file holds a full 40-character SHA) |
@@ -72,6 +76,16 @@ every push to `main`. Each job is a check that is required on `main`
 | `audit` | `pip-audit` on the locked dependencies |
 | `secrets` | gitleaks over the commits of the change and the checked-out files |
 | `image` | `docker build` of the `Dockerfile`, no push |
+| `e2e-smoke` | `docker compose up --build --wait`, then `pytest tests/e2e`; `docker compose logs` when it fails |
+
+`.github/workflows/release-image.yml` runs on every pushed tag that starts with `v` (the docs
+fix no backend tag format yet) and publishes the image to `ghcr.io/<owner>/tripmate-backend`
+with the git tag and the commit SHA as tags, using the run's `GITHUB_TOKEN`
+(`packages: write`) and no other secret. The image's `RELEASE_VERSION` is the tag.
+
+Production until the beta is `render.yaml` (one free web service running
+`python -m app.all_in_one` after `alembic upgrade head`, free Key Value, no database; PostgreSQL
+is Supabase). The alert rules for Grafana Cloud and the manual steps are in `ops/`.
 
 `contracts-ref` (repository root) holds the full commit SHA of
 `tripmate-contracts` that the backend pins: one line, no comment. It is
