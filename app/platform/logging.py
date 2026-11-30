@@ -100,10 +100,10 @@ _QUERY_ATTRIBUTES = ("url.query", "http.query")
 # it is given are empty, so the empty lists do not guarantee anything: this scrubber, which drops
 # every header attribute before a span leaves the process, does.
 _HEADER_ATTRIBUTE_PREFIXES = ("http.request.header.", "http.response.header.")
-# Libraries whose own INFO line logs a full request URL, query string included.
 _STANDARD_METHODS = frozenset(
     {"GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"}
 )
+# Libraries whose own INFO line logs a full request URL, query string included.
 _QUIET_LOGGERS = ("httpx", "httpcore")
 
 _HANDLER_MARK = "_tripmate_stdout_json"
@@ -116,7 +116,6 @@ _configure_lock = threading.Lock()
 # for integer: "<email>"`, `Key (email)=(<email>) already exists`). A database error reaches
 # Sentry with its type, SQLSTATE, constraint, table, and column names and its stack, not that text.
 _DATABASE_ATTRIBUTES = ("sqlstate", "constraint_name", "table_name", "column_name")
-_MAX_CHAIN = 20
 
 
 def _is_database_error(error: BaseException) -> bool:
@@ -134,10 +133,14 @@ def _is_database_error(error: BaseException) -> bool:
 
 
 def _linked_errors(error: BaseException) -> list[BaseException]:
-    """The exception and everything it links to: `__cause__`, `__context__`, SQLAlchemy `.orig`."""
+    """The exception and everything it links to, at any depth.
+
+    Follows `__cause__`, `__context__`, SQLAlchemy `.orig`, and the items of an exception group.
+    An identity check keeps a cycle from looping.
+    """
     found: list[BaseException] = []
     pending: list[BaseException] = [error]
-    while pending and len(found) < _MAX_CHAIN:
+    while pending:
         current = pending.pop()
         if any(current is seen for seen in found):
             continue
@@ -149,6 +152,8 @@ def _linked_errors(error: BaseException) -> list[BaseException]:
         ):
             if isinstance(link, BaseException):
                 pending.append(link)
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
     return found
 
 
@@ -605,7 +610,8 @@ class Observability:
         """Record an error raised after the response started as an `exception` event.
 
         The SERVER span normally ends after the background tasks, so the error goes on the span
-        while it is open; if it has ended already, on a short child span of it. The exporter drops the message and the stack of the event.
+        while it is open; if it has ended already, on a short child span of it. The exporter drops
+        the message and the stack of the event.
         """
         if self.tracer_provider is None:
             return

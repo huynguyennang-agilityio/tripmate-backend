@@ -20,6 +20,7 @@ from tests.integration.platform.test_F10_observability import _events, _memory_t
 from tests.support import client_for, free_port
 
 API_SOURCE = """\
+import asyncio
 import os
 from typing import Annotated
 
@@ -51,6 +52,50 @@ async def duplicate(session: Session) -> dict[str, str]:
     await session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
     for _ in range(2):
         await session.execute(text("INSERT INTO {table} (marker) VALUES (:v)"), {{"v": os.environ["F10_EMAIL"]}})
+    return {{}}
+
+
+@router.get("/{segment}/group", dependencies=[Depends(public)])
+async def group(session: Session) -> dict[str, str]:
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(
+            session.execute(
+                text("SELECT CAST(CAST(:v AS text) AS int)"), {{"v": os.environ["F10_EMAIL"]}}
+            )
+        )
+    return {{}}
+
+
+@router.get("/{segment}/nested-group", dependencies=[Depends(public)])
+async def nested_group(session: Session) -> dict[str, str]:
+    async def inner() -> None:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(
+                session.execute(
+                    text("SELECT CAST(CAST(:v AS text) AS int)"), {{"v": os.environ["F10_EMAIL"]}}
+                )
+            )
+
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(inner())
+    return {{}}
+
+
+@router.get("/{segment}/mixed-group", dependencies=[Depends(public)])
+async def mixed_group(session: Session) -> dict[str, str]:
+    async def fail() -> None:
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            raise ValueError("keep me") from None
+
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(
+            session.execute(
+                text("SELECT CAST(CAST(:v AS text) AS int)"), {{"v": os.environ["F10_EMAIL"]}}
+            )
+        )
+        tasks.create_task(fail())
     return {{}}
 
 
@@ -169,3 +214,20 @@ async def test_F10_R1_DB3_other_error_keeps_its_message(
     assert len(events) == 1, events
     values = [v["value"] for v in events[0]["exception"]["values"]]
     assert values == ["boom 123"]
+
+
+@pytest.mark.parametrize("route", ["group", "nested-group", "mixed-group"])
+async def test_F10_R2_D1_group_event_has_no_bound_value(
+    set_settings, monkeypatch, module_folder, unique_table, route
+) -> None:
+    email = f"{uuid.uuid4().hex[:8]}@example.com"
+    _, events = await _call(set_settings, monkeypatch, module_folder, unique_table, email, route)
+
+    assert len(events) == 1, events
+    dumped = json.dumps(events[0], default=str)
+    assert email not in dumped
+    assert "invalid input syntax" not in dumped
+    assert "parameters:" not in dumped
+    assert "22P02" in dumped
+    if route == "mixed-group":
+        assert "keep me" in dumped
