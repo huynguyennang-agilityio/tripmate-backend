@@ -507,9 +507,16 @@ class Observability:
         )
 
     def set_queue_state(self, depth: int, oldest_job_age_seconds: float) -> None:
-        """For the queue (card F9): the jobs waiting and the age of the oldest."""
+        """Fed by the worker (card F9): the jobs waiting and the age of the oldest."""
         self._queue_depth = depth
         self._job_age_seconds = oldest_job_age_seconds
+
+    def span(self, name: str) -> contextlib.AbstractContextManager[Any]:
+        """A span for the worker and the scheduler (a no-op without a tracer provider)."""
+        if self.tracer_provider is None:
+            return contextlib.nullcontext()
+        tracer = self.tracer_provider.get_tracer(SERVICE_NAME, self.release)
+        return tracer.start_as_current_span(name, kind=trace.SpanKind.INTERNAL)
 
     def _observe_queue_depth(self, options: CallbackOptions) -> Iterable[Observation]:
         return [Observation(self._queue_depth)]
