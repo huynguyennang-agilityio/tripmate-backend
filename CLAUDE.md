@@ -78,8 +78,8 @@ every push to `main`. Each job is a check that is required on `main`
 | `image` | `docker build` of the `Dockerfile`, no push |
 | `e2e-smoke` | `docker compose up --build --wait`, then `pytest tests/e2e`; `docker compose logs` when it fails |
 
-`.github/workflows/release-image.yml` runs on every pushed tag that starts with `v` (the docs
-fix no backend tag format yet) and publishes the image to `ghcr.io/<owner>/tripmate-backend`
+`.github/workflows/release-image.yml` runs on every pushed tag that starts with `v` (a backend
+release tag is `v<major>.<minor>.<patch>`, from `v0.1.0`; EPIC-11 spec, section 2.8) and publishes the image to `ghcr.io/<owner>/tripmate-backend`
 with the git tag and the commit SHA as tags, using the run's `GITHUB_TOKEN`
 (`packages: write`) and no other secret. The image's `RELEASE_VERSION` is the tag.
 

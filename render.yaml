@@ -13,8 +13,8 @@ services:
     name: tripmate-backend
     runtime: image
     image:
-      # The image published for each release tag (.github/workflows/release-image.yml). If the
-      # package is private, add its registry credentials on Render (Settings > Registry).
+      # The image published for each release tag (.github/workflows/release-image.yml). The
+      # package is public (EPIC-11 spec, section 2.8), so Render needs no registry credentials.
       url: ghcr.io/huynguyennang-agilityio/tripmate-backend:v0.1.0
     plan: free
     region: singapore

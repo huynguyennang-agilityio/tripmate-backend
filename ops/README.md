@@ -43,8 +43,8 @@ minutes.
 1. Tag the commit on `main` with a tag that starts with `v` (for example `v0.1.0`) and push the
    tag. The workflow `Release image` publishes `ghcr.io/huynguyennang-agilityio/tripmate-backend`
    with the tags `v0.1.0` and the commit's SHA. Check the package page lists both (F11-2).
-   The first time, make the package public (Package settings > Change visibility), or give Render
-   registry credentials for ghcr.io.
+   The first time, make the package public (Package settings > Change visibility), as EPIC-11
+   spec section 2.8 decides; Render then pulls it with no registry credentials.
 2. Set the image tag in `render.yaml` to the new tag, merge, and let Render deploy it (or set the
    tag in the service's settings).
 3. The start command runs `alembic upgrade head` and then the three processes. Check
