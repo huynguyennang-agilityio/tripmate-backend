@@ -24,9 +24,9 @@ services:
     # process, so SIGTERM from Render reaches it, and it passes the signal to the three processes.
     dockerCommand: sh -c "python -m alembic upgrade head && exec python -m app.all_in_one"
     healthCheckPath: /v1/health
-    # The worker waits up to 20 s for running jobs when it stops (WORKER_STOP_WAIT_SECONDS); the
-    # launcher gives the processes 50 s; Render waits this long before it kills the instance.
-    maxShutdownDelaySeconds: 60
+    # Render waits 30 s after SIGTERM before it kills the instance. The free plan cannot change
+    # this (maxShutdownDelaySeconds is paid only), so the launcher gives the processes 25 s and the
+    # worker waits up to 20 s for its running jobs (WORKER_STOP_WAIT_SECONDS).
     envVars:
       - key: DATABASE_URL
         # The Supabase session pooler, postgresql+asyncpg://... (never the transaction pooler).

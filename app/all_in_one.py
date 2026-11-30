@@ -10,8 +10,8 @@ the other two with SIGTERM and exits non-zero (a process is meant to run for eve
 platform restarts the whole instance. When it gets SIGTERM or SIGINT it passes the signal to all
 three and exits with `0` once they ended. A process that has not ended `STOP_GRACE_SECONDS`
 after the signal is killed. The worker needs up to 20 s for its running jobs
-(`WORKER_STOP_WAIT_SECONDS`), so this grace must stay below the platform's stop delay
-(`maxShutdownDelaySeconds` in `render.yaml`), which is longer.
+(`WORKER_STOP_WAIT_SECONDS`), so this grace sits between that and the platform's stop delay
+(Render waits 30 s after SIGTERM, and the free plan cannot change it).
 
 It reads no setting itself; each process checks its own.
 """
@@ -29,9 +29,10 @@ COMMANDS: dict[str, tuple[str, ...]] = {
     "worker": ("-m", "app.worker"),
     "scheduler": ("-m", "app.scheduler"),
 }
-# Seconds the processes get to end after SIGTERM, before they are killed. Render's
-# `maxShutdownDelaySeconds` (60) is longer, so the launcher is the one that gives up first.
-STOP_GRACE_SECONDS = 50.0
+# Seconds the processes get to end after SIGTERM, before they are killed. Render kills the
+# instance 30 s after SIGTERM (fixed on the free plan), so the launcher gives up first; the
+# worker's 20 s wait for running jobs fits inside it.
+STOP_GRACE_SECONDS = 25.0
 POLL_SECONDS = 0.2
 
 
