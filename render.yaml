@@ -5,6 +5,7 @@
 # is the queue and cache. There is no database here: PostgreSQL is a Supabase project, reached
 # through its session pooler (port 5432), and DATABASE_URL is a secret the product owner sets on
 # Render. Moving the three processes to separate instances before the beta changes this file only.
+# The Web static site (WF3) is the last service before Key Value.
 #
 # Deploying: set the image tag below to the release tag to run and push; to roll back, set the
 # previous tag (or redeploy the previous image on Render). The image's release version is the tag.
@@ -57,6 +58,30 @@ services:
         sync: false
       - key: OTEL_EXPORTER_OTLP_HEADERS
         sync: false
+
+  # The Web static site (EPIC-11 spec, sections 2.8 and 2.11; ADR-0007; card WF3 of tripmate-web):
+  # the static export of tripmate-web, built by Render from its `main`, deployed by hand like
+  # the backend. Every `/join/*` path is the join page (an Invitation link's code is read in
+  # the browser); tripmate-web's scripts/serve-static.mjs serves the smoke set the same way.
+  - type: web
+    name: tripmate-web
+    runtime: static
+    repo: https://github.com/huynguyennang-agilityio/tripmate-web
+    branch: main
+    autoDeployTrigger: "off"
+    buildCommand: npm ci && npm run build
+    staticPublishPath: out
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      # The public address of the API (tripmate-backend above, https://...onrender.com until the
+      # domain); read at build time. Public, not a secret; the product owner sets it on Render.
+      - key: NEXT_PUBLIC_API_URL
+        sync: false
+    routes:
+      - type: rewrite
+        source: /join/*
+        destination: /join.html
 
   - type: keyvalue
     name: tripmate-redis
