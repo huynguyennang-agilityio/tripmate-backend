@@ -440,6 +440,21 @@ class IdempotencyMiddleware:
         factory: SessionFactory = scope["app"].state.session_factory
         return factory
 
+    @staticmethod
+    def _report(scope: Scope, claim: Claim, error: Exception) -> None:
+        """Log the error's type (never its text, which can quote a rejected value) and send the
+        error to Sentry with the request ID, when the app has error reporting."""
+        logger.error("Could not end idempotency key row %s (%s)", claim.id, type(error).__name__)
+        try:
+            observability = getattr(scope["app"].state, "observability", None)
+            if observability is not None:
+                request_id = scope.get("state", {}).get("request_id")
+                observability.capture_exception(
+                    error, request_id if isinstance(request_id, str) else None
+                )
+        except Exception:
+            logger.warning("The error could not be reported")
+
     async def _release(self, scope: Scope, claim: Claim) -> None:
         """Drop the row (best effort: an abandoned row frees the key after 60 seconds)."""
         try:
@@ -463,8 +478,8 @@ class IdempotencyMiddleware:
             else:
                 await claim.handoff.rollback()
             await _delete(self._factory(scope), claim)
-        except Exception:
-            logger.exception("Could not end idempotency key row %s", claim.id)
+        except Exception as error:
+            self._report(scope, claim, error)
             await self._release(scope, claim)
             await self._answer(scope, receive, send, AppError(500, SERVER_ERROR))
             return False
@@ -490,8 +505,8 @@ class IdempotencyMiddleware:
             elif not await self._store_success(factory, claim, start, body):
                 await self._answer(scope, receive, send, AppError(409, IDEMPOTENCY_IN_PROGRESS))
                 return
-        except Exception:
-            logger.exception("Could not end idempotency key row %s", claim.id)
+        except Exception as error:
+            self._report(scope, claim, error)
             await self._release(scope, claim)
             await self._answer(scope, receive, send, AppError(500, SERVER_ERROR))
             return
