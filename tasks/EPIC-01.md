@@ -6,7 +6,7 @@
 **Machine:** Mac 1\
 **Spec:** [EPIC-01 spec](https://github.com/huynguyennang-agilityio/tripmate-docs/blob/main/docs/specs/epic-01/spec.md)\
 **Status:** Proposed\
-**Version:** 1.0
+**Version:** 1.1
 
 The tasks of EPIC-01 in this repository, in the order they start. Each task holds everything its Trello card will say ([development-flow.md](https://github.com/huynguyennang-agilityio/tripmate-docs/blob/main/docs/development-flow.md), section 1). The behaviour, the design, the order of the cards across repositories, and the checkpoints are in the spec, sections 2, 4, and 6. All the work is in the module `identity`.
 
@@ -50,7 +50,7 @@ Test case levels are the letters of [test-strategy.md](https://github.com/huyngu
 
 - Every endpoint of 4.2, except `GET /v1/me/readiness-summary` (EPIC-13), declared as a stub that returns `501`, with its request and response schemas, its access declaration, and its `Idempotency-Key` rule of 4.2.
 - Every response schema has an example.
-- The error codes of 2.5 in the contract, `403 auth.origin_refused` among them, with the field codes `auth.email_invalid`, `auth.password_too_short`, `auth.password_too_long`, `auth.password_too_common`, and `profile.display_name_invalid`.
+- The error codes of 2.5 in the contract, `403 auth.origin_refused` among them, with the field codes `auth.email_invalid`, `auth.password_too_short`, `auth.password_too_long`, `auth.password_too_common`, and `profile.display_name_invalid`: each code is a named example, keyed by the code, of the error response of every operation that returns it, and the field codes are in the `fields` of the `400` examples, as the product owner decided on 2026-12-01.
 - The register and sign-in bodies name the client kind: `web`, `mobile`, or `desktop` (5.1).
 - `POST /v1/auth/sessions/end-others`, new in this epic; it and `DELETE /v1/auth/sessions/{id}` answer `204`.
 - `PATCH /v1/me` takes the display name only, so a body with `email` is refused (5.1).
@@ -62,6 +62,7 @@ Test case levels are the letters of [test-strategy.md](https://github.com/huyngu
 **Leaves out**
 
 - The behaviour of every endpoint: B1 to B12.
+- Registering the new codes in the backend's code list: the card that first returns each code does it, once C0 has added its text.
 - Tagging the draft contract and the text of each code in both languages: C0 in `tripmate-contracts`.
 
 **Done when**
@@ -743,3 +744,4 @@ A test generated from the contract: every endpoint except the public ones of 4.2
 | Version | Date | Changes |
 |---------|------|---------|
 | 1.0 | 2026-12-01 | First version: the 13 tasks of EPIC-01 in this repository, from the EPIC-01 spec, sections 6 and 7, with scope, what each leaves out, the reason for its risk level, and its manual checks. |
+| 1.1 | 2026-12-01 | B0 scope, as the product owner decided before the tests: each error code is a named example of the error responses that return it, with the field codes in the `400` examples; B0 does not register the codes, the card that first returns each one does. |
