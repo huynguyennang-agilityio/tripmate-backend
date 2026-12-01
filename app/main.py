@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 
 import uvicorn
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from opentelemetry.sdk.metrics.export import MetricReader
 from opentelemetry.sdk.trace.export import SpanExporter
 from sentry_sdk.transport import Transport
@@ -25,6 +26,26 @@ from app.platform.logging import Observability, install_observability, install_r
 from app.platform.modules import include_routes, scan_modules
 from app.platform.rate_limits import install_rate_limits, install_rate_limits_contract
 from app.platform.redis_client import create_redis
+
+CORS_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+CORS_HEADERS = ["X-Device-Id", "Idempotency-Key", "Authorization", "Content-Type"]
+
+
+def install_cors(app: FastAPI, origins: tuple[str, ...]) -> None:
+    """Let a browser call the API from `origins` (credentials allowed, for the Web refresh cookie).
+
+    With no origin, nothing is added, so no answer carries a CORS header.
+    """
+    if not origins:
+        return
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(origins),
+        allow_credentials=True,
+        allow_methods=CORS_METHODS,
+        allow_headers=CORS_HEADERS,
+        expose_headers=["X-Request-Id"],
+    )
 
 
 def create_app(
@@ -98,8 +119,12 @@ def create_app(
         span_exporter=span_exporter,
         metric_reader=metric_reader,
     )
-    # Added last, so it is the outermost middleware (see RequestIdMiddleware).
+    # Outermost but for the CORS and request log middleware (see RequestIdMiddleware).
     install_request_id(app)
+    # Outside the request ID middleware, so a preflight is answered before the device ID, access,
+    # idempotency, and rate limit layers, and so an error answered by any of them still carries
+    # the CORS headers a browser needs to read it. Empty list: the middleware is not added.
+    install_cors(app, settings.cors_origins)
     # The outermost: one log line and one latency point per request, whatever the status.
     install_request_log(app)
     return app

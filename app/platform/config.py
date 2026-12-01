@@ -43,6 +43,7 @@ SETTING_NAMES = {
     "APP_ENV": "app_env",
     "DATABASE_POOL_SIZE": "database_pool_size",
     "DATABASE_MAX_OVERFLOW": "database_max_overflow",
+    "CORS_ORIGINS": "cors_origins",
 }
 
 # `APP_ENV=production` makes these four required (EPIC-11 spec, section 2.7); locally and in
@@ -160,6 +161,23 @@ def parse_otlp_headers(value: str) -> dict[str, str]:
     return headers
 
 
+# `scheme://host` with an optional `:port`: no user, path (a trailing `/` is one), query, or `*`.
+_ORIGIN = re.compile(
+    r"[A-Za-z][A-Za-z0-9+.\-]*://(?:[A-Za-z0-9.\-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?"
+)
+
+
+def _checked_origins(value: Any) -> tuple[str, ...]:
+    """Origins separated by `,`; spaces around entries and empty entries are ignored."""
+    if not isinstance(value, str):
+        raise ValueError("must be text")
+    origins = tuple(entry.strip() for entry in value.split(",") if entry.strip())
+    # The message is fixed text: it never quotes the entry.
+    if any(_ORIGIN.fullmatch(origin) is None for origin in origins):
+        raise ValueError("each entry must be an origin: scheme://host with an optional :port")
+    return origins
+
+
 _PEM_BLOCK = re.compile(r"-----BEGIN PUBLIC KEY-----.*?-----END PUBLIC KEY-----", re.DOTALL)
 
 
@@ -207,6 +225,13 @@ class Settings(BaseModel):
     # The size of each process's connection pool (see DEFAULT_DATABASE_POOL_SIZE).
     database_pool_size: Annotated[int, Field(ge=1)] = DEFAULT_DATABASE_POOL_SIZE
     database_max_overflow: Annotated[int, Field(ge=0)] = DEFAULT_DATABASE_MAX_OVERFLOW
+    # The origins a browser may call the API from (EPIC-11 spec, section 2.11). Empty: none.
+    cors_origins: tuple[str, ...] = ()
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def _origins(cls, value: Any) -> tuple[str, ...]:
+        return _checked_origins(value)
 
     @field_validator("access_token_public_keys", mode="before")
     @classmethod

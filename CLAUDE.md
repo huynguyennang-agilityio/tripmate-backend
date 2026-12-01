@@ -284,6 +284,16 @@ size the connection pool of each process; the API, the worker, and the scheduler
 own. `render.yaml` sets 3 and 2 (at most 5 each, 15 for the three processes) to stay inside
 Supabase's free session pooler (about 15 clients).
 
+`CORS_ORIGINS` (optional) lists the origins a browser may call the API from, separated by `,`
+(spaces around entries ignored). An origin is `scheme://host` with an optional `:port`: no path (not
+even a trailing `/`), no query, no `*`; any scheme, such as the Desktop window's `tauri://localhost`.
+A bad entry stops start-up and names the setting. Empty or not set allows no cross-origin call and
+adds no CORS header. `create_app` installs Starlette's `CORSMiddleware` (credentials allowed, for the
+Web refresh cookie; headers `X-Device-Id`, `Idempotency-Key`, `Authorization`, `Content-Type`;
+`X-Request-Id` exposed) outside the request ID middleware, so a preflight is answered before the device
+ID, access, idempotency, and rate limit layers. Dev sets `http://localhost:3000`, the Desktop window's
+origin, and the dev Web address; production sets its Web address only.
+
 ## Observability
 
 `app/platform/logging.py` (EPIC-11 spec, section 2.6):
