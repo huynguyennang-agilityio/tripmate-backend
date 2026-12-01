@@ -162,9 +162,19 @@ def parse_otlp_headers(value: str) -> dict[str, str]:
 
 
 # `scheme://host` with an optional `:port`: no user, path (a trailing `/` is one), query, or `*`.
-_ORIGIN = re.compile(
-    r"[A-Za-z][A-Za-z0-9+.\-]*://(?:[A-Za-z0-9.\-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?"
-)
+# Lower case only, and no default port: a browser sends `Origin` in lower case and leaves the
+# default port out, and Starlette compares the strings exactly, so anything else would start
+# fine and never match.
+_ORIGIN = re.compile(r"[a-z][a-z0-9+.\-]*://(?:[a-z0-9.\-]+|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?")
+_DEFAULT_PORT_SUFFIX = {"http": ":80", "https": ":443"}
+
+
+def _is_origin(entry: str) -> bool:
+    if _ORIGIN.fullmatch(entry) is None:
+        return False
+    scheme = entry.partition("://")[0]
+    suffix = _DEFAULT_PORT_SUFFIX.get(scheme)
+    return suffix is None or not entry.endswith(suffix)
 
 
 def _checked_origins(value: Any) -> tuple[str, ...]:
@@ -173,8 +183,11 @@ def _checked_origins(value: Any) -> tuple[str, ...]:
         raise ValueError("must be text")
     origins = tuple(entry.strip() for entry in value.split(",") if entry.strip())
     # The message is fixed text: it never quotes the entry.
-    if any(_ORIGIN.fullmatch(origin) is None for origin in origins):
-        raise ValueError("each entry must be an origin: scheme://host with an optional :port")
+    if not all(_is_origin(origin) for origin in origins):
+        raise ValueError(
+            "each entry must be a lower-case origin: scheme://host with an optional :port that"
+            " is not the scheme's default"
+        )
     return origins
 
 

@@ -300,11 +300,11 @@ Supabase's free session pooler (about 15 clients).
 
 `CORS_ORIGINS` (optional) lists the origins a browser may call the API from, separated by `,`
 (spaces around entries ignored). An origin is `scheme://host` with an optional `:port`: no path (not
-even a trailing `/`), no query, no `*`; any scheme, such as the Desktop window's `tauri://localhost`.
+even a trailing `/`), no query, no `*`, lower case only, and no default port (`:80` on `http`, `:443` on `https`: a browser never sends them, so such an entry would match nothing); any scheme, such as the Desktop window's `tauri://localhost`.
 A bad entry stops start-up and names the setting. Empty or not set allows no cross-origin call and
 adds no CORS header. `create_app` installs Starlette's `CORSMiddleware` (credentials allowed, for the
-Web refresh cookie; headers `X-Device-Id`, `Idempotency-Key`, `Authorization`, `Content-Type`;
-`X-Request-Id` exposed) outside the request ID middleware, so a preflight is answered before the device
+Web refresh cookie; headers `X-Device-Id`, `Idempotency-Key`, `Authorization`, `Content-Type`,
+`If-Match`; `ETag`, `Retry-After`, `Sunset`, and `X-Request-Id` exposed) outside the request ID middleware, so a preflight is answered before the device
 ID, access, idempotency, and rate limit layers. Dev sets `http://localhost:3000`, the Desktop window's
 origin, and the dev Web address; production sets its Web address only.
 

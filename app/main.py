@@ -28,7 +28,10 @@ from app.platform.rate_limits import install_rate_limits, install_rate_limits_co
 from app.platform.redis_client import create_redis
 
 CORS_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
-CORS_HEADERS = ["X-Device-Id", "Idempotency-Key", "Authorization", "Content-Type"]
+CORS_HEADERS = ["X-Device-Id", "Idempotency-Key", "Authorization", "Content-Type", "If-Match"]
+# Response headers browser code may read (api-design.md, sections 3, 4.2, and 6): none of them is
+# on the CORS safelist.
+CORS_EXPOSED_HEADERS = ["ETag", "Retry-After", "Sunset", "X-Request-Id"]
 
 
 def install_cors(app: FastAPI, origins: tuple[str, ...]) -> None:
@@ -44,7 +47,7 @@ def install_cors(app: FastAPI, origins: tuple[str, ...]) -> None:
         allow_credentials=True,
         allow_methods=CORS_METHODS,
         allow_headers=CORS_HEADERS,
-        expose_headers=["X-Request-Id"],
+        expose_headers=CORS_EXPOSED_HEADERS,
     )
 
 

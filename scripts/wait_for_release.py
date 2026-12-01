@@ -12,6 +12,7 @@ printed without its query string, so nothing secret that rides in a URL is ever 
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import sys
 import time
@@ -51,7 +52,8 @@ def _is_live(
 ) -> bool:
     try:
         status, body = fetch(health_url)
-    except OSError:
+    except (OSError, http.client.HTTPException):
+        # A connection cut while Render swaps instances can surface as either.
         return False
     return status == 200 and body is not None and body.get("version") == sha
 
