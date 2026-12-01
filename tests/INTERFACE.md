@@ -63,6 +63,10 @@ What the tests need from the code, and nothing more, card by card:
   EPIC-11 spec, version 3.14, sections 2.8 and 2.11, and the task's
   scope, version 2.2 (cases F18-1 to F18-6; F18-7 to F18-11 are manual
   checks), in the section "F18: CORS and the release wait".
+- B0 Accounts contract stub: from the EPIC-01 spec, version 1.9,
+  sections 2.5, 4.2, and 5.1, api-design.md, sections 2 and 3.1, and
+  the task's scope, EPIC-01 tasks version 1.0 (cases B0-1 to B0-4), in
+  the section "B0: Accounts contract stub".
 
 ## Running the tests
 
@@ -2154,3 +2158,111 @@ def main(argv: list[str] | None = None) -> int: ...
   [--interval 10]` exits `0` when the SHA answers and `1` after the time limit, with the SHA in
   its standard error. The test runs it against a closed local port with `--timeout 0
   --interval 0` and expects exit `1` with the SHA in standard error, within 60 seconds.
+
+## B0: Accounts contract stub
+
+The tests are `tests/contract/identity/test_B0_contract.py` (B0-1 and
+B0-2, level C), `tests/api/identity/test_B0_stubs.py` (B0-1 and B0-3,
+level A), and `tests/unit/identity/test_B0_requirement_ids.py` (B0-4,
+level U), with their helpers in `tests/contract/identity/b0_support.py`.
+Each test name starts with the requirement ID it proves
+(test-strategy.md, section 1: `test_AUTH_01_...`, read by the
+`requirements` job), followed by the case ID (`B0_1`, ...), so every ID
+that B0 adds to `tests/requirement-ids.txt` has a test that ran.
+
+### B0: The endpoints
+
+The module `identity` serves, as stubs declared with `stub()` (section
+"F12: Declaring a stub"), every endpoint of spec 4.2 except
+`GET /v1/me/readiness-summary`, with the method and the path exactly as
+below (the contract's path template for the session is `{id}`):
+
+| Endpoint | Access (F5) | `Idempotency-Key` | Success status |
+|----------|-------------|-------------------|----------------|
+| `POST /v1/auth/register` | `public` | Required | `201` |
+| `POST /v1/auth/login` | `public` | Not taken | (not checked) |
+| `POST /v1/auth/refresh` | `public` | Not taken | (not checked) |
+| `POST /v1/auth/logout` | `signed_in` | (not checked) | (not checked) |
+| `GET /v1/auth/sessions` | `signed_in` | (not checked) | (not checked) |
+| `DELETE /v1/auth/sessions/{id}` | `signed_in` | (not checked) | `204`, no content |
+| `POST /v1/auth/sessions/end-others` | `signed_in` | (not checked) | `204`, no content |
+| `GET /v1/me` | `signed_in` | (not checked) | (not checked) |
+| `PATCH /v1/me` | `signed_in` | (not checked) | (not checked) |
+| `POST /v1/auth/password-reset` | `public` | Required | `202` |
+| `POST /v1/auth/password-reset/confirm` | `public` | Not taken | `204`, no content |
+| `POST /v1/auth/email-verification` | `public` | Not taken | `204`, no content |
+| `POST /v1/me/email-verification/resend` | `signed_in` | Required | `204`, no content |
+
+- "Required" is the F7 declaration `Depends(idempotent)`, so the
+  contract shows it as in "F7: The contract" (a required header
+  `Idempotency-Key`, `string`/`uuid`, and a `409` `ErrorResponse`), and
+  a call with no key is `400 request.idempotency_key_required`. "Not
+  taken": the operation has no `Idempotency-Key` parameter.
+- A `signed_in` operation has `security: [{"bearerAuth": []}]` and a
+  `401` in the contract (as F5 writes it); a `public` one has no
+  `security`.
+- Where a success status is given, it is the operation's only `2xx`
+  response in the contract; a `204` has no `content`.
+- The register and sign-in request bodies have exactly one property
+  whose schema (after `$ref`) has the `enum` `web`, `mobile`, `desktop`
+  (in any order), and it is `required`. Its name is the code's choice.
+- `PATCH /v1/me` refuses a body with `email`: `400 request.invalid`
+  (spec 5.1), while the same body without it reaches the stub (`501`).
+
+### B0: The codes of 2.5 in the contract
+
+Decided by the product owner on 2026-12-01 (spec 5.1 and the B0 task):
+
+- An error response of an accounts operation carries one named example
+  per code it can return, keyed by the code, in
+  `responses["<status>"].content["application/json"].examples["<code>"]`
+  (an Example Object, or a `$ref` to one, whose `value` is an error body
+  of F4 with `error.code` equal to the key). For example
+  `POST /v1/auth/login` → `responses["401"]...examples["auth.invalid_credentials"]`.
+- The `400` examples of the operations that validate input carry the
+  field codes in `error.fields` (`[{"field": ..., "code": ...}]`).
+- Over the 13 operations above, the examples hold every code of spec 2.5
+  under its status: `400 request.invalid`, `401 auth.invalid_credentials`,
+  `401 auth.session_ended`, `403 auth.origin_refused`,
+  `404 auth.session_not_found`, `409 auth.email_taken`,
+  `410 auth.link_expired`, `422 auth.session_is_current`; and the field
+  codes `auth.email_invalid`, `auth.password_too_short`,
+  `auth.password_too_long`, `auth.password_too_common`,
+  `profile.display_name_invalid` in some `400` example.
+- An example whose key is not its `error.code` fails the test.
+- B0 does not register these codes (`registry.add_error_codes`); each
+  behaviour card registers a code when it first returns it. The tests
+  neither require nor forbid registration.
+
+### B0: How the tests call a stub
+
+- The app runs in process (`client_for(build_app())`) on the real
+  PostgreSQL, brought to the head migration once per file, and Redis,
+  with `RATE_LIMIT_PER_MINUTE=0` and an Ed25519 public key in
+  `ACCESS_TOKEN_PUBLIC_KEYS` (F7's `use_services`).
+- Every request carries a new `X-Device-Id`; one to a "Required"
+  endpoint carries a new `Idempotency-Key`; one to a `signed_in`
+  endpoint carries a valid token (F6's `token_for`).
+- After `build_app()`, the tests set
+  `app.state.registry.session_hook` to a function that says every
+  session is active, in place of whatever `identity` registers, so the
+  stubs need no `sessions` table.
+- The body is built from the operation's `application/json` request
+  schema in `app.openapi()`: the schema's first `examples` entry (or
+  `example`) when it has one; otherwise a value built from `$ref`,
+  `anyOf`/`oneOf`/`allOf`, `enum`, `const`, `type`, the `required`
+  properties of an object, `format` (`email`, `uuid`, `date-time`,
+  `date`), `minLength`, `maxLength`, `minimum`, and `minItems`. A
+  schema with `pattern` and no example fails the test; give it an
+  example. A path's `{id}` is a new UUID.
+
+### B0: The cases
+
+| Case | Given | Expected |
+|------|-------|----------|
+| B0-1 (C) | The contract, generated as in F12 | Every endpoint above is there, with `x-stub: true`, a `501`, its success status, its `Idempotency-Key` rule, and its access |
+| B0-1 (A) | Each endpoint, called as above | `501` with `{"error": {"code": "server.not_implemented", "params", "fields", "requestId"}}`; a "Required" one with no key is `400 request.idempotency_key_required` |
+| B0-2 | The contract | Every response of every endpoint above that has content has an example (on the media type, or on its schema after `$ref`, or on an array's items); `check_examples` gives `[]` and `check` exits `0` |
+| B0-2 | The contract | Every code of 2.5 under its status, and every field code in a `400` example, as in "B0: The codes of 2.5 in the contract" |
+| B0-3 | Each `signed_in` endpoint, called with no `Authorization` | `401 auth.not_signed_in` |
+| B0-4 | `tests/requirement-ids.txt`, read with `flowchecks.requirements.load_ids` | It holds `AUTH-01`, `AUTH-02`, `AUTH-03`, `AUTH-06`, `AUTH-07`, and `FR-01` |
