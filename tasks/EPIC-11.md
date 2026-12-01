@@ -6,7 +6,7 @@
 **Machine:** Mac 1\
 **Spec:** [EPIC-11 spec](https://github.com/huynguyennang-agilityio/tripmate-docs/blob/main/docs/specs/epic-11/spec.md)\
 **Status:** Proposed\
-**Version:** 2.1
+**Version:** 2.2
 
 The tasks of EPIC-11 in this repository, in the order they start. Each task holds everything its Trello card will say ([development-flow.md](https://github.com/huynguyennang-agilityio/tripmate-docs/blob/main/docs/development-flow.md), section 1). The behaviour, the design, the order of the cards across repositories, and the checkpoints are in the spec, section 6.
 
@@ -31,6 +31,7 @@ Test case levels are the letters of [test-strategy.md](https://github.com/huyngu
 | [F15](#f15) | Failing first for tests in any language | S | High | F14 | 3 |
 | [F16](#f16) | Failing first sets up each test commit | S | High | F15 | 3 |
 | [F17](#f17) | Examples on every success response | S | High | F12 | 3 |
+| [F18](#f18) | Dev follows develop, release pull requests, and CORS | M | High | F11, F12 | 5 |
 
 ## F1
 
@@ -895,7 +896,70 @@ None.
 - [ ] F11-4: A deploy whose migration fails → The deploy stops; the previous version keeps serving
 - [ ] F11-5: A rollback → Redeploying the previous image restores the previous version
 - [ ] F11-6: The one production instance → The API answers, a job enqueued by a request runs, and the scheduler ticks
-- [ ] Checkpoint: `docker compose up` runs the whole stack, and the health check answers locally and in production.
+- [ ] Checkpoint: `docker compose up` runs the whole stack, and the health check answers locally and on the environment F11 sets up, which F18 names dev.
+
+## F18
+
+**F18 Dev follows develop, release pull requests, and CORS**
+
+**Facts**
+
+| Fact | Value |
+|------|-------|
+| Epic | EPIC-11 |
+| Repository | `tripmate-backend` |
+| Machine | Mac 1, wave 5 |
+| Size | M |
+| Risk | High: it changes the branches every card merges into, how the image is published and deployed, the contract publishing trigger, and which origins may call the API |
+| Depends on | F11, F12 |
+| Requirements | Performance |
+| Spec sections | 2.8, 2.9, 2.10, 2.11, 2.12 |
+
+**Scope**
+
+- `develop` in `tripmate-backend`, `tripmate-contracts`, `tripmate-web`, `tripmate-mobile`, and `tripmate-desktop`, made from `main` and set as the default branch; the checks of 2.9 required on `develop` and on `main`, and branches kept up to date with the branch they merge into. `tripmate-docs` keeps `main` only.
+- The image published to GitHub Container Registry for every merge to `develop`, tagged with the commit SHA, which is also its release version; the release tag image stays as F11 built it.
+- The dev pipeline: after a merge to `develop` passes every check, a job publishes the image, calls dev's Render deploy hook (the GitHub Actions secret `RENDER_DEPLOY_HOOK_DEV`), and waits until `GET /v1/health` answers `200` with the new SHA as its version; after ten minutes without it, the job fails and GitHub tells the product owner.
+- The environment F11 set up on Render becomes dev: `render.yaml` and `ops/README.md` say dev, and the hosting section of `README.md` follows (Supabase, migrations in the start command).
+- The release flow: a pull request named `Release v<version>` from `develop` to `main`; when it merges, CI tags the merge commit with that version, publishes the image, and runs the production deploy job with the secret `RENDER_DEPLOY_HOOK_PROD`; until production exists the secret is missing, and the job says so and passes.
+- Contract publishing (F12) runs on pushes to `develop`: its pull request goes into `develop` of `tripmate-contracts`, and the environment `contracts` allows `develop` only.
+- The setting `CORS_ORIGINS`: a comma-separated list of origins allowed to call the API from a browser, with `X-Device-Id`, `Idempotency-Key`, and `Authorization` allowed, and credentials allowed for the Web refresh cookie. Empty means no cross-origin call is allowed. Dev sets `http://localhost:3000`, the Desktop window's origin, and the dev Web address; production sets its Web address only.
+- Staging written in `render.yaml` and turned off, with its settings, so creating it is one pull request plus a Supabase project.
+
+**Leaves out**
+
+- Creating production on Render and its Supabase project: when the product owner asks for the first release.
+- Creating staging: before the beta at the latest (2.8).
+- The two deploy hook secrets: the product owner sets them in GitHub, never in a file or in chat.
+
+**Done when**
+
+2.8 to 2.12: `develop` is the default branch in every code repository with the checks of 2.9 required; a merge to `develop` reaches dev with no step by hand and the health check answers with its SHA; a release pull request to `main` gets its tag and runs the production job; contract publishing follows `develop`; `CORS_ORIGINS` lets the Web on `localhost:3000` call dev; staging is written and turned off.
+
+**Test cases**
+
+| Case | Kind | Given | Expected | Level |
+|------|------|-------|----------|-------|
+| F18-1 | Main | `CORS_ORIGINS` holds `http://localhost:3000`; a preflight from that origin for `POST` with `X-Device-Id`, `Idempotency-Key`, and `Authorization` | `200` with that origin, the three headers, and credentials allowed; no device ID needed | A |
+| F18-2 | Error | A request from an origin not in `CORS_ORIGINS` | No `Access-Control-Allow-Origin` in the answer | A |
+| F18-3 | Edge | `CORS_ORIGINS` empty or not set | No cross-origin call is allowed; a request with no `Origin` is served as before | A |
+| F18-4 | Error | `CORS_ORIGINS` with an entry that is not an origin (a path, or `*` while credentials are allowed) | Start-up stops and names the setting | U |
+| F18-5 | Main | The wait step, with a health check that answers the old SHA and then the new one | It passes once the new SHA answers | U |
+| F18-6 | Error | The wait step, with a health check that never answers the new SHA | It fails after its time limit and names the SHA it waited for | U |
+| F18-7 | Main | A merge to `develop` that passes CI | The image tagged with the SHA is in GitHub Container Registry, dev answers `GET /v1/health` with that SHA, and no step was taken by hand | M |
+| F18-8 | Main | A merged pull request `Release v0.2.0` from `develop` to `main` | The merge commit is tagged `v0.2.0`, its image is published, and the production job runs (or, with no production secret, says so and passes) | M |
+| F18-9 | Main | Every code repository | `develop` is the default branch and the checks of 2.9 are required on `develop` and `main` | M |
+| F18-10 | Main | A merge to `develop` that changes the contract | The pull request in `tripmate-contracts` goes into `develop` | M |
+| F18-11 | Main | The Web on Windows (WF2-2) and the `dev` app on Mac 2 (MF2-2) | Each calls dev through its generated client and shows the real answer | M |
+
+**Manual checks**
+
+- [ ] F18-7: A merge to `develop` that passes CI → the image tagged with the SHA is in GitHub Container Registry, dev answers `GET /v1/health` with that SHA, and no step was taken by hand
+- [ ] F18-8: A merged pull request `Release v0.2.0` from `develop` to `main` → the merge commit is tagged `v0.2.0`, its image is published, and the production job runs (or, with no production secret, says so and passes)
+- [ ] F18-9: Every code repository → `develop` is the default branch and the checks of 2.9 are required on `develop` and `main`
+- [ ] F18-10: A merge to `develop` that changes the contract → the pull request in `tripmate-contracts` goes into `develop`
+- [ ] F18-11: The Web on Windows (WF2-2) and the `dev` app on Mac 2 (MF2-2) → each calls dev through its generated client and shows the real answer
+- [ ] Checkpoint: `develop` is the default branch in every code repository; a merge to `develop` reaches dev with no step by hand, and the Web on Windows and the `dev` app on Mac 2 call it; a release pull request to `main` gets its tag, and the production job is ready for when production is created.
 
 ## Version History
 
@@ -913,3 +977,4 @@ None.
 | 1.9 | 2026-11-27 | New task F16, as the product owner decided during CT2: failing first runs the caller's setup command in the worktree of each test commit. |
 | 2.0 | 2026-11-27 | F6 scope and risk, as the product owner decided before the code: the ceiling `RATE_LIMIT_PER_MINUTE` (300, off at `0`), counted for the IP address from `X-Forwarded-For` and for the user, in a fixed window, with the health check left out; the contract documents `429` and `503`, so F6 is High risk; the IP address counted before the token check; a service counting a key itself. |
 | 2.1 | 2026-11-27 | New task F17, as the product owner decided after CT2 tagged `contracts-v0.1.0` with no example on `GET /v1/health`: the example check covers every success response, not only stubs, and the health check gets a response model with an example. |
+| 2.2 | 2026-12-01 | New task F18, as EPIC-11 spec 3.13 decided: `develop` as the default branch of every code repository, dev following it through the image and Render's deploy hook, release pull requests tagged by CI, contract publishing on `develop`, staging written and turned off; and, as the product owner decided, the `CORS_ORIGINS` setting that lets the Web on `localhost:3000` call dev. The F11 checkpoint says dev. |
