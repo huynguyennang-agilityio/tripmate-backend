@@ -1,27 +1,30 @@
 # Publishes the contract (EPIC-11 spec, section 2.10; card F12).
 #
-# Runs only on a push to `main`. Two jobs: `generate` runs the project's code and has no
-# environment and no secret; `publish` uses the GitHub environment `contracts`, which only
-# `main` may deploy from, runs no project code, and only downloads the file. `CONTRACTS_TOKEN`
-# must be a secret of that environment (and not of the repository), so a branch that edits
-# this file can neither run `publish` nor read the token.
+# Runs only on a push to `develop` (F18; before F18 it ran on `main`). Two jobs: `generate` runs
+# the project's code and has no environment and no secret; `publish` uses the GitHub environment
+# `contracts`, which only `develop` may deploy from, runs no project code, and only downloads the
+# file. `CONTRACTS_TOKEN` must be a secret of that environment (and not of the repository), so a
+# branch that edits this file can neither run `publish` nor read the token.
+# The environment's deployment branch rule must allow `develop` only: that is a GitHub setting the
+# product owner changes (Settings, Environments, contracts); this file cannot change it. Until it
+# does, `publish` is refused on `develop`.
 #
-# `publish` compares the file with `main` and with the branch `backend/openapi` of
+# `publish` compares the file with `develop` and with the branch `backend/openapi` of
 # `tripmate-contracts`:
-# - equal to `main`: nothing is pushed, and an open pull request from the branch is closed
+# - equal to `develop`: nothing is pushed, and an open pull request from the branch is closed
 #   with a comment (it holds a contract nobody serves any more);
-# - different from `main` and from the branch: one commit on the branch (force-updated);
-# - different from `main`, equal to the branch: no push (a push would remove the
+# - different from `develop` and from the branch: one commit on the branch (force-updated);
+# - different from `develop`, equal to the branch: no push (a push would remove the
 #   `human-approved` label of the open pull request);
-# - different from `main`: a pull request from the branch is opened when none is open, and
+# - different from `develop`: a pull request from the branch is opened when none is open, and
 #   its text updated after a push.
-# It does nothing when this commit is no longer the tip of `main`, so a re-run of an old run
+# It does nothing when this commit is no longer the tip of `develop`, so a re-run of an old run
 # cannot publish an older contract.
 name: Publish contract
 
 on:
   push:
-    branches: [main]
+    branches: [develop]
 
 permissions:
   contents: read
@@ -64,19 +67,19 @@ jobs:
     timeout-minutes: 10
     environment: contracts
     steps:
-      - name: Is this commit still the tip of main?
+      - name: Is this commit still the tip of develop?
         id: tip
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
-          tip="$(git ls-remote "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git" refs/heads/main | cut -f1)"
+          tip="$(git ls-remote "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git" refs/heads/develop | cut -f1)"
           if [ "$tip" = "$SHA" ]; then
             echo "current=true" >> "$GITHUB_OUTPUT"
           else
             echo "current=false" >> "$GITHUB_OUTPUT"
-            echo "A later commit is on main: this run publishes nothing."
+            echo "A later commit is on develop: this run publishes nothing."
           fi
       - name: Download openapi.json
         if: steps.tip.outputs.current == 'true'
@@ -89,11 +92,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.CONTRACTS_REPO }}
-          ref: main
+          ref: develop
           path: contracts
           token: ${{ secrets.CONTRACTS_TOKEN }}
           persist-credentials: false
-      - name: Compare with main and with the branch
+      - name: Compare with develop and with the branch
         id: compare
         if: steps.tip.outputs.current == 'true'
         working-directory: contracts
@@ -101,9 +104,9 @@ jobs:
           GH_TOKEN: ${{ secrets.CONTRACTS_TOKEN }}
         run: |
           if cmp -s ../generated/openapi.json openapi.json; then
-            echo "same_as_main=true" >> "$GITHUB_OUTPUT"
+            echo "same_as_develop=true" >> "$GITHUB_OUTPUT"
           else
-            echo "same_as_main=false" >> "$GITHUB_OUTPUT"
+            echo "same_as_develop=false" >> "$GITHUB_OUTPUT"
           fi
           gh auth setup-git
           if git ls-remote --exit-code --heads origin "$CONTRACTS_BRANCH" > /dev/null; then
@@ -116,8 +119,8 @@ jobs:
           else
             echo "same_as_branch=false" >> "$GITHUB_OUTPUT"
           fi
-      - name: Close the pull request when the contract equals main again
-        if: steps.tip.outputs.current == 'true' && steps.compare.outputs.same_as_main == 'true'
+      - name: Close the pull request when the contract equals develop again
+        if: steps.tip.outputs.current == 'true' && steps.compare.outputs.same_as_develop == 'true'
         env:
           GH_TOKEN: ${{ secrets.CONTRACTS_TOKEN }}
         run: |
@@ -125,14 +128,14 @@ jobs:
             --json number --jq '.[0].number // empty')"
           if [ -n "$number" ]; then
             gh pr close "$number" --repo "$CONTRACTS_REPO" \
-              --comment "The contract equals main again: nothing to merge."
+              --comment "The contract equals develop again: nothing to merge."
           else
-            echo "openapi.json equals main of tripmate-contracts and no pull request is open."
+            echo "openapi.json equals develop of tripmate-contracts and no pull request is open."
           fi
       - name: Push the branch
         id: push
         if: >-
-          steps.tip.outputs.current == 'true' && steps.compare.outputs.same_as_main == 'false'
+          steps.tip.outputs.current == 'true' && steps.compare.outputs.same_as_develop == 'false'
           && steps.compare.outputs.same_as_branch == 'false'
         working-directory: contracts
         env:
@@ -148,7 +151,7 @@ jobs:
           git commit -m "openapi.json from tripmate-backend $BACKEND_SHA"
           git push --force origin "$CONTRACTS_BRANCH"
       - name: Open or update the pull request
-        if: steps.tip.outputs.current == 'true' && steps.compare.outputs.same_as_main == 'false'
+        if: steps.tip.outputs.current == 'true' && steps.compare.outputs.same_as_develop == 'false'
         env:
           GH_TOKEN: ${{ secrets.CONTRACTS_TOKEN }}
           BACKEND_SHA: ${{ github.sha }}
@@ -160,7 +163,7 @@ jobs:
           number="$(gh pr list --repo "$CONTRACTS_REPO" --head "$CONTRACTS_BRANCH" --state open \
             --json number --jq '.[0].number // empty')"
           if [ -z "$number" ]; then
-            gh pr create --repo "$CONTRACTS_REPO" --base main --head "$CONTRACTS_BRANCH" \
+            gh pr create --repo "$CONTRACTS_REPO" --base develop --head "$CONTRACTS_BRANCH" \
               --title "$title" --body "$body"
           elif [ "$PUSHED" = "true" ]; then
             gh pr edit "$number" --repo "$CONTRACTS_REPO" --title "$title" --body "$body"

@@ -1,14 +1,14 @@
-# Three of the four flow checks on every pull request to `main` (EPIC-11 spec, section 2.12):
+# Three of the four flow checks on every pull request to `develop` or `main` (EPIC-11 spec, section 2.12):
 # `flow / failing-first`, `flow / test-lock`, and `flow / mutation`. They run the pull request's
 # own tests, so they run on `pull_request`. The fourth, the risk gate, is `gate / risk-gate` from
 # `risk-gate.yml` (`pull_request_target`), which a pull request cannot change. All four are
-# required on `main`; do not require `flow / risk-gate`, which is skipped here.
+# required on `develop` and `main`; do not require `flow / risk-gate`, which is skipped here.
 # `edited` runs the checks again when the description changes (the surviving mutants).
 name: Flow
 
 on:
   pull_request:
-    branches: [main]
+    branches: [develop, main]
     types: [opened, synchronize, reopened, edited]
 
 permissions:
@@ -28,5 +28,6 @@ jobs:
       run-mutation: true
       databases: true
       run-risk-gate: false
-      # This repository's own checks as they are on `main`, not as the pull request changes them.
+      # This repository's own checks as they are on the pull request's base branch (`develop` or
+      # `main`: its tip commit), not as the pull request changes them.
       flowchecks-ref: ${{ github.event.pull_request.base.sha }}

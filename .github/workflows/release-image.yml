@@ -4,11 +4,25 @@
 # tagged with the git tag and with the commit's SHA, and its RELEASE_VERSION is the git tag. The
 # only credential is the run's own GITHUB_TOKEN, which only the push step sees; no third-party
 # action runs here.
+#
+# It also runs as a reusable workflow (`workflow_call`, F18): release.yml calls it with the
+# version and the merge commit of a release pull request, because a tag that a workflow pushes
+# with GITHUB_TOKEN does not start this file. A tag pushed by hand still starts it.
 name: Release image
 
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_call:
+    inputs:
+      version:
+        description: The release version, `v<major>.<minor>.<patch>`
+        required: true
+        type: string
+      sha:
+        description: The full SHA of the commit to build
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -22,8 +36,8 @@ jobs:
       contents: read
       packages: write
     env:
-      TAG_NAME: ${{ github.ref_name }}
-      COMMIT_SHA: ${{ github.sha }}
+      TAG_NAME: ${{ inputs.version || github.ref_name }}
+      COMMIT_SHA: ${{ inputs.sha || github.sha }}
     steps:
       - name: Check the tag
         # The trigger's pattern is a glob: this is the exact check (and a safe place to stop).
@@ -31,6 +45,7 @@ jobs:
           [[ "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a release tag"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.COMMIT_SHA }}
           persist-credentials: false
       - name: Build, tag, and push
         env:

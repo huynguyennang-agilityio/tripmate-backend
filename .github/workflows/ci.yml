@@ -1,13 +1,18 @@
-# Backend CI (EPIC-11 spec, section 2.9). Each job is one required check on `main`;
-# the job `name` is the check's name, so keep the names stable.
+# Backend CI (EPIC-11 spec, section 2.9). Each job except `deploy-dev` is one required check on
+# `develop` and `main`; the job `name` is the check's name, so keep the names stable.
 # Checks of later cards (F5, F14) join in their own cards.
+#
+# `deploy-dev` (F18, spec 2.8) runs only on a push to `develop`, after every other job passed: it
+# publishes the image tagged with the commit SHA, calls dev's Render deploy hook, and waits until
+# the health check answers with that SHA. It is not a required check (a pull request never runs
+# it). The secret `RENDER_DEPLOY_HOOK_DEV` is set by the product owner; nothing here prints it.
 name: CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [develop, main]
   push:
-    branches: [main]
+    branches: [develop, main]
 
 permissions:
   contents: read
@@ -19,6 +24,8 @@ concurrency:
 env:
   # Every `uv sync` and `uv run` fails when uv.lock is stale against pyproject.toml.
   UV_LOCKED: "1"
+  # What `deploy-dev` waits on; a repository variable of the same name overrides it.
+  DEV_HEALTH_URL: ${{ vars.DEV_HEALTH_URL || 'https://tripmate-backend-hniy.onrender.com/v1/health' }}
 
 jobs:
   lint:
@@ -444,3 +451,79 @@ jobs:
       - name: Stop the stack
         if: ${{ always() }}
         run: docker compose down --volumes
+
+  deploy-dev:
+    name: deploy-dev
+    # Every other job of this workflow, so a merge that fails any check never reaches dev.
+    needs:
+      - lint
+      - types
+      - unit
+      - integration
+      - requirements
+      - imports
+      - error-codes
+      - contract
+      - migrations
+      - audit
+      - secrets
+      - image
+      - e2e-smoke
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    # One deploy at a time, in the order of the merges; a running deploy is never cancelled.
+    concurrency:
+      group: deploy-dev
+      cancel-in-progress: false
+    steps:
+      - name: Is the deploy hook set?
+        env:
+          RENDER_DEPLOY_HOOK_DEV: ${{ secrets.RENDER_DEPLOY_HOOK_DEV }}
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK_DEV" ]; then
+            echo "::error::The secret RENDER_DEPLOY_HOOK_DEV is not set. Dev exists, so a missing deploy hook is a mistake: the product owner sets it in the repository's Actions secrets."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and push the image
+        env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          docker build \
+            --build-arg "RELEASE_VERSION=$COMMIT_SHA" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$COMMIT_SHA" \
+            --label "org.opencontainers.image.version=$COMMIT_SHA" \
+            --tag "$image:$COMMIT_SHA" \
+            .
+          docker push "$image:$COMMIT_SHA"
+          echo "Published $image:$COMMIT_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - name: Call dev's deploy hook with the image
+        env:
+          RENDER_DEPLOY_HOOK_DEV: ${{ secrets.RENDER_DEPLOY_HOOK_DEV }}
+          COMMIT_SHA: ${{ github.sha }}
+        # The hook already has a `?key=` query, so the image joins it with `&`. The address goes to
+        # curl on standard input (`--config -`), never on its command line, and `--fail` makes a
+        # refusal an error whose message does not hold the address.
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$COMMIT_SHA"
+          encoded="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$image")"
+          printf 'url = "%s&imgURL=%s"\n' "$RENDER_DEPLOY_HOOK_DEV" "$encoded" \
+            | curl --fail --silent --show-error --request POST --output /dev/null --config -
+          echo "Called dev's deploy hook for $image" >> "$GITHUB_STEP_SUMMARY"
+      - name: Wait until dev answers with this commit
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+        run: >-
+          python3 scripts/wait_for_release.py "$DEV_HEALTH_URL" "$COMMIT_SHA"
+          --timeout 600 --interval 10
