@@ -58,9 +58,11 @@ or Redis fails, never skips, when `TEST_DATABASE_URL` or
 
 ## CI
 
-`.github/workflows/ci.yml` runs on every pull request to `main` and on
-every push to `main`. Each job is a check that is required on `main`
-(EPIC-11 spec, section 2.9); the check's name is the job's name:
+Every card's pull request goes into `develop`; `main` takes only release pull requests
+(`Release v<major>.<minor>.<patch>`, from `develop`). `.github/workflows/ci.yml` runs on every pull
+request to `develop` or `main` and on every push to either. Each job except `deploy-dev` is a check
+that is required on `develop` and `main` (EPIC-11 spec, section 2.9); the check's name is the job's
+name:
 
 | Job | Runs |
 |-----|------|
@@ -77,13 +79,24 @@ every push to `main`. Each job is a check that is required on `main`
 | `secrets` | gitleaks over the commits of the change and the checked-out files |
 | `image` | `docker build` of the `Dockerfile`, no push, then imports `app.main`, `app.worker`, `app.scheduler`, `app.seed`, and `app.all_in_one` inside the built image |
 | `e2e-smoke` | `docker compose up --build --wait`, then `pytest tests/e2e`; `docker compose logs` when it fails |
+| `deploy-dev` | not a required check; only on a push to `develop`, and `needs` every job above. Builds the image with `RELEASE_VERSION` the full commit SHA and pushes `ghcr.io/<owner>/tripmate-backend:<sha>` (`GITHUB_TOKEN`, `packages: write`), then calls the deploy hook of the secret `RENDER_DEPLOY_HOOK_DEV` with the image (`&imgURL=`; the address goes to curl on standard input, never on a command line; a missing secret fails the job), then `python3 scripts/wait_for_release.py "$DEV_HEALTH_URL" <sha> --timeout 600 --interval 10` (the repository variable `DEV_HEALTH_URL` overrides dev's default address). Concurrency group `deploy-dev`, never cancelled, so deploys run in order |
+
+`.github/workflows/release.yml` (F18) runs when a pull request into `main` is closed: only when it
+is merged, its head is `develop` of this repository, and its title is exactly
+`Release v<major>.<minor>.<patch>` does anything run. Job `tag` tags the merge commit with the
+version through the API (it fails when the tag exists); job `image` calls `release-image.yml` as a
+reusable workflow (a tag pushed with `GITHUB_TOKEN` does not start workflows) with the version and
+the merge commit; job `deploy-production` calls the hook of the secret `RENDER_DEPLOY_HOOK_PROD`
+with the image and waits on the repository variable `PROD_HEALTH_URL` (the wait is skipped, with a
+note, when it is unset). With no secret it writes in its summary that production does not exist
+yet, and passes. The product owner sets both deploy hook secrets in GitHub; nothing prints them.
 
 `.github/workflows/release-image.yml` runs on every pushed tag of the form `v<major>.<minor>.<patch>` (from `v0.1.0`; EPIC-11 spec,
 sections 2.8 and 3.10; its first step checks the tag with a regular expression) and publishes the image to `ghcr.io/<owner>/tripmate-backend`
 with the git tag and the commit SHA as tags, using the run's `GITHUB_TOKEN`
 (`packages: write`) and no other secret. The image's `RELEASE_VERSION` is the tag.
 
-Production until the beta is `render.yaml` (one free web service running
+Dev (and, once created, production) until the beta is `render.yaml` (one free web service running
 `python -m app.all_in_one` after `alembic upgrade head`, free Key Value, no database; PostgreSQL
 is Supabase). The alert rules for Grafana Cloud and the manual steps are in `ops/`.
 
@@ -116,12 +129,13 @@ actions are pinned to a full commit SHA with the version in a comment.
   from `app/platform/contract.py`: the contract marks it `x-stub: true`, it answers
   `501 server.not_implemented`, and the check fails (naming `<METHOD> <path>`) when a response
   schema has no example (`json_schema_extra={"examples": [...]}` on the model).
-- `.github/workflows/publish-contract.yml` runs only on pushes to `main`. Job `generate`
+- `.github/workflows/publish-contract.yml` runs only on pushes to `develop`. Job `generate`
   (no secret) uploads the file; job `publish` (environment `contracts`, secret
   `CONTRACTS_TOKEN`, no project code) force-updates the branch `backend/openapi` of
-  `tripmate-contracts` only when the file differs from both `main` there and the branch, opens
-  or updates one pull request, closes it when the file equals `main` again, and does nothing
-  when its commit is no longer the tip of `main`.
+  `tripmate-contracts` only when the file differs from both `develop` there and the branch, opens
+  or updates one pull request into `develop` of `tripmate-contracts`, closes it when the file
+  equals `develop` again, and does nothing when its commit is no longer the tip of `develop`. The
+  environment `contracts` must allow `develop` only: a GitHub setting the product owner changes.
 - `server.not_implemented` is one of `PLATFORM_ERROR_CODES` in `app/platform/errors.py`, so
   the `error-codes` job checks its text; a stub's `501` and the `400` that FastAPI documents
   use `ErrorResponse`, which carries an example.
@@ -131,19 +145,19 @@ actions are pinned to a full commit SHA with the version in a comment.
 ## Flow checks
 
 `.github/workflows/flow.yml` runs the four checks of development-flow.md,
-section 2.3, on every pull request to `main` (EPIC-11 spec, section 2.12).
+section 2.3, on every pull request to `develop` or `main` (EPIC-11 spec, section 2.12).
 The code is the `flowchecks/` package (`failing_first`, `test_lock`,
 `mutation`, `risk_gate`), offered to the other code repositories as the
 reusable workflow `.github/workflows/flow-checks.yml`.
 
 The checks that judge a pull request are never the pull request's own:
 `flow.yml` (on `pull_request`, so it can run the head's tests) runs the
-`flowchecks` code of the base commit, and the risk gate is its own workflow,
+`flowchecks` code of the base commit (the tip of the pull request's base branch, `develop` or `main`), and the risk gate is its own workflow,
 `.github/workflows/risk-gate.yml` on `pull_request_target`, a file the pull
 request cannot edit. It checks out only the base, fetches the head's objects,
 and diffs them; it never runs anything from the head (the header of
 `risk-gate-check.yml` explains why that is safe). The four required checks on
-`main` are exactly `flow / failing-first`, `flow / test-lock`,
+`develop` and `main` are exactly `flow / failing-first`, `flow / test-lock`,
 `flow / mutation`, and `gate / risk-gate`. `flow / risk-gate` exists but is
 always skipped here; never require it.
 

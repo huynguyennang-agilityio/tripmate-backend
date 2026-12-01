@@ -273,10 +273,30 @@ section 2.3, and a summary is in [CLAUDE.md](CLAUDE.md), section "How a card is 
 
 ## Hosting plan
 
-Production runs on Render, Singapore region
-([architecture.md, section 9](https://github.com/huynguyennang-agilityio/tripmate-docs/blob/main/docs/architecture.md#9-deployment-and-operations)).
-Until the beta it is small: one instance on the free plan runs the API, the worker, and
-the scheduler together, with free Render Postgres and Key Value plans, and migrations as
-the pre-deploy step (`render.yaml`). Card F11 builds this; see the
+Until the beta there are two environments besides the local one: dev, which exists, and
+production, which is created when the first release is asked for. Staging is written in
+`render.yaml` and turned off. Both run on Render, Singapore region
+([architecture.md, section 9](https://github.com/huynguyennang-agilityio/tripmate-docs/blob/main/docs/architecture.md#9-deployment-and-operations)),
+and are small: one instance on the free plan runs the API, the worker, and the scheduler together
+(`render.yaml`), with free Render Key Value. PostgreSQL is a Supabase project on the free plan, not
+Render's database; `DATABASE_URL` is its session pooler and is set on Render, never in the repository.
+Migrations run in the start command, `python -m app.all_in_one --migrate`: when one fails the
+process exits, the new instance never passes the health check, and Render keeps the previous one.
+
+- Dev follows `develop`. After a merge that passes every check, the job `deploy-dev` of
+  `.github/workflows/ci.yml` publishes `ghcr.io/huynguyennang-agilityio/tripmate-backend:<commit SHA>`
+  (the SHA is its release version), calls dev's deploy hook, and waits up to ten minutes until
+  `GET /v1/health` answers `200` with that SHA.
+- A release is a pull request named `Release v<major>.<minor>.<patch>` from `develop` to `main`.
+  When it is merged, `.github/workflows/release.yml` tags the merge commit, publishes the image, and
+  runs the production deploy job, which says so and passes while production does not exist.
+- The product owner sets two secrets in GitHub (Settings, Secrets and variables, Actions):
+  `RENDER_DEPLOY_HOOK_DEV` and, once production exists, `RENDER_DEPLOY_HOOK_PROD`. They are never
+  written in a file or in chat.
+- `CORS_ORIGINS` lists the origins a browser may call the API from. Dev: `http://localhost:3000`,
+  the Desktop window's origin, and the dev Web address. Production: its Web address only.
+
+See the
 [EPIC-11 spec](https://github.com/huynguyennang-agilityio/tripmate-docs/blob/main/docs/specs/epic-11/spec.md),
-section 2.8, and [tasks/EPIC-11.md](tasks/EPIC-11.md), card F11. Nothing is deployed yet.
+section 2.8, [tasks/EPIC-11.md](tasks/EPIC-11.md), cards F11 and F18, and [ops/README.md](ops/README.md)
+for the steps done by hand.

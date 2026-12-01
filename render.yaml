@@ -1,4 +1,6 @@
-# Production until the beta (EPIC-11 spec, section 2.8; ADR-0008).
+# Dev (EPIC-11 spec, section 2.8; ADR-0008): the environment Mac 2, Windows, and phones build
+# against. It follows `develop`; production (not created yet) and staging (written below, turned
+# off) have their own services.
 #
 # One free web service runs the API, the worker, and the scheduler together from the one backend
 # image, each process still with its own command (app/all_in_one.py), and Render's free Key Value
@@ -7,15 +9,19 @@
 # Render. Moving the three processes to separate instances before the beta changes this file only.
 # The Web static site (WF3) is the last service before Key Value.
 #
-# Deploying: set the image tag below to the release tag to run and push; to roll back, set the
-# previous tag (or redeploy the previous image on Render). The image's release version is the tag.
+# Deploying: nobody deploys by hand. The dev pipeline (.github/workflows/ci.yml, job `deploy-dev`)
+# publishes the image of each commit merged to `develop`, tagged with its SHA, calls this
+# service's deploy hook with that image, and waits for `/v1/health` to answer with the SHA. So the
+# image tag below is only what a fresh Blueprint starts from, not what dev runs. To roll back,
+# merge a revert to `develop` (or redeploy the previous image on Render for a moment).
 services:
   - type: web
     name: tripmate-backend
     runtime: image
     image:
-      # The image published for each release tag (.github/workflows/release-image.yml). The
-      # package is public (EPIC-11 spec, section 2.8), so Render needs no registry credentials.
+      # An image published for a release tag (.github/workflows/release-image.yml); the dev
+      # pipeline replaces it with the SHA image at every merge to `develop`. The package is
+      # public (EPIC-11 spec, section 2.8), so Render needs no registry credentials.
       url: ghcr.io/huynguyennang-agilityio/tripmate-backend:v0.1.1
     plan: free
     region: singapore
@@ -58,6 +64,11 @@ services:
         sync: false
       - key: OTEL_EXPORTER_OTLP_HEADERS
         sync: false
+      # The origins a browser may call the API from, separated by commas. Dev:
+      # http://localhost:3000 (the Web on a developer's machine), the Desktop window's origin, and
+      # the dev Web address. The product owner sets it on Render; empty allows no cross-origin call.
+      - key: CORS_ORIGINS
+        sync: false
 
   # The Web static site (EPIC-11 spec, sections 2.8 and 2.11; ADR-0007; card WF3 of tripmate-web):
   # the static export of tripmate-web, built by Render from its `main`, deployed by hand like
@@ -90,3 +101,52 @@ services:
     maxmemoryPolicy: noeviction
     # No access from outside Render: only the services of this workspace reach it.
     ipAllowList: []
+
+# Staging: written, not created (EPIC-11 spec, section 2.8). Render Blueprints have no `enabled`
+# flag, so the block stays commented out. Creating staging = uncomment the two blocks below in
+# one pull request and create a Supabase project for it (the free plan allows one project, so
+# dev's or production's must be removed or the plan paid). It is the same shape as dev: its own
+# Supabase DATABASE_URL, its own Key Value, its own secrets, and a deploy hook the pipeline would
+# call (add a job like `deploy-dev` with a secret `RENDER_DEPLOY_HOOK_STAGING` when it is created).
+#
+#  - type: web
+#    name: tripmate-backend-staging
+#    runtime: image
+#    image:
+#      url: ghcr.io/huynguyennang-agilityio/tripmate-backend:v0.1.1
+#    plan: free
+#    region: singapore
+#    dockerCommand: python -m app.all_in_one --migrate
+#    healthCheckPath: /v1/health
+#    envVars:
+#      - key: DATABASE_URL
+#        # Staging's own Supabase session pooler, postgresql+asyncpg://...
+#        sync: false
+#      - key: APP_ENV
+#        value: production
+#      - key: DATABASE_POOL_SIZE
+#        value: "3"
+#      - key: DATABASE_MAX_OVERFLOW
+#        value: "2"
+#      - key: REDIS_URL
+#        fromService:
+#          type: keyvalue
+#          name: tripmate-redis-staging
+#          property: connectionString
+#      - key: CORS_ORIGINS
+#        sync: false
+#      - key: ACCESS_TOKEN_PUBLIC_KEYS
+#        sync: false
+#      - key: SENTRY_DSN
+#        sync: false
+#      - key: OTEL_EXPORTER_OTLP_ENDPOINT
+#        sync: false
+#      - key: OTEL_EXPORTER_OTLP_HEADERS
+#        sync: false
+#
+#  - type: keyvalue
+#    name: tripmate-redis-staging
+#    plan: free
+#    region: singapore
+#    maxmemoryPolicy: noeviction
+#    ipAllowList: []
