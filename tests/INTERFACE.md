@@ -59,6 +59,10 @@ What the tests need from the code, and nothing more, card by card:
   spec, version 3.8, sections 2.7 and 2.8 and the two F11 decisions on
   seed data and the smoke set in 5.1 (case F11-1; F11-2 to F11-6 are
   manual checks), in the section "F11: Local stack and seed".
+- F18 Dev follows develop, release pull requests, and CORS: from the
+  EPIC-11 spec, version 3.14, sections 2.8 and 2.11, and the task's
+  scope, version 2.2 (cases F18-1 to F18-6; F18-7 to F18-11 are manual
+  checks), in the section "F18: CORS and the release wait".
 
 ## Running the tests
 
@@ -2054,3 +2058,99 @@ The compose services the test reads (other services are the code's choice):
 
 - `tests/e2e/` is left out of the ordinary test run (`pytest tests`, the `unit` and
   `integration` CI jobs); how is the code's choice (spec 2.8).
+
+## F18: CORS and the release wait
+
+The tests are in `tests/api/platform/test_F18_cors.py` (F18-1 to F18-3, level A: the app in
+process against the real PostgreSQL and Redis of `TEST_DATABASE_URL` and `TEST_REDIS_URL`),
+`tests/unit/platform/test_F18_cors_origins_setting.py` (F18-4, level U: PostgreSQL and Redis on
+closed local ports), and `tests/unit/platform/test_F18_wait_for_release.py` (F18-5 and F18-6,
+level U: fakes, no network, no real sleeping). Where the spec and the task name nothing, the
+choices below are the lead session's.
+
+### F18: The setting `CORS_ORIGINS`
+
+| Name | Required | Meaning |
+|------|----------|---------|
+| `CORS_ORIGINS` | No | The origins a browser may call the API from, separated by `,` |
+
+- A setting of the existing settings (`app/platform/config.py`), read from the environment like
+  the others; `.env.example` lists it with no value.
+- Spaces around entries are ignored. Empty or not set means no origin is allowed, and is not an
+  error.
+- An origin is `scheme://host` with an optional `:port` and nothing else: no path (a trailing
+  `/` counts as a path), no query, no `*` (alone or in the host). Any scheme is accepted, for
+  example the Desktop window's `tauri://localhost`.
+- A bad entry (F18-4) stops start-up: `load_settings(environ)` (`app.platform.config`) raises
+  `SettingsError` whose message contains `CORS_ORIGINS`, and `python -m app.main` exits with a
+  non-zero code within 30 seconds with `CORS_ORIGINS` in its output, before it reaches
+  PostgreSQL or Redis. A list with one bad entry among good ones is refused too. The tests check
+  `load_settings` with the bad entries `http://localhost:3000/app`, `http://localhost:3000/`,
+  `http://localhost:3000?next=1`, `*`, `https://*.example.test`, `localhost:3000`, and
+  `http://localhost:3000, http://localhost:3000/app`; each time they also load
+  ` http://localhost:3000 , tauri://localhost,https://dev-web.example.test,http://127.0.0.1:8080 `
+  and the empty value, which must be accepted. The process is started with the path and with `*`.
+
+### F18: The CORS answer
+
+Header names are compared case-insensitively, and so are the entries of
+`Access-Control-Allow-Headers` (a comma-separated list).
+
+| Given | Request | Expected |
+|-------|---------|----------|
+| Origin listed (F18-1) | `OPTIONS /v1/health` and `OPTIONS /v1/platform/whoami` with `Origin`, `Access-Control-Request-Method: POST`, `Access-Control-Request-Headers: X-Device-Id, Idempotency-Key, Authorization`; no `X-Device-Id`, no token | `200`; `Access-Control-Allow-Origin` equal to the origin; `Access-Control-Allow-Credentials: true`; `Access-Control-Allow-Headers` contains the three headers |
+| Origin listed (F18-1) | `GET /v1/health` with `Origin` | `200` with `Access-Control-Allow-Origin` equal to the origin |
+| Origin not listed (F18-2) | The same preflights, and `GET /v1/health` with that `Origin` | No `Access-Control-Allow-Origin` (status not checked); on the same app a preflight from the listed origin gets it |
+| `CORS_ORIGINS` empty or not set (F18-3) | The same preflights and `GET /v1/health` from `http://localhost:3000` | No `Access-Control-Allow-Origin` |
+| `CORS_ORIGINS` empty or not set (F18-3) | `GET /v1/health` with no `Origin` | `200`, body `version` equal to `RELEASE_VERSION`, no `Access-Control-Allow-Origin`; an app built afterwards with `http://localhost:3000` listed allows that origin's preflight |
+
+- F18-1 runs with `CORS_ORIGINS=http://localhost:3000` and with
+  ` https://dev-web.example.test , http://localhost:3000,tauri://localhost `.
+- F18-2 lists `http://localhost:3000` and sends `http://evil.example.test`,
+  `http://localhost:3001`, and `https://localhost:3000`.
+- The health check's JSON key for the release version is `version` (`app/platform/health.py`,
+  and F11-1).
+
+### F18: The release wait
+
+`scripts/wait_for_release.py` (no `scripts/__init__.py` is needed): the tests load it from its
+file with `importlib.util.spec_from_file_location`, under a name of their own, and run it as
+`python scripts/wait_for_release.py ...` from the repository root. So it uses no relative
+import and does not rely on being part of a package.
+
+```python
+class ReleaseNotLive(Exception): ...
+
+def wait_for_release(
+    health_url: str,
+    sha: str,
+    *,
+    timeout: float,
+    interval: float,
+    fetch: Callable[[str], tuple[int, dict | None]],
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> None: ...
+
+def main(argv: list[str] | None = None) -> int: ...
+```
+
+- `fetch(health_url)` returns the HTTP status and the parsed JSON body, or `None` when there is
+  none. A `fetch` that raises an `OSError` counts as not live yet.
+- It returns `None` as soon as a fetch answers `200` with a body whose `version` equals `sha`,
+  and fetches no more. Any other answer (an old SHA, another status, no body, an `OSError`) is
+  not live yet: it calls `sleep(interval)` and fetches again.
+- The time limit is measured on `clock` (read at the start). It raises `ReleaseNotLive`, whose
+  message contains `sha`, once `timeout` seconds have passed on `clock` without the new SHA:
+  not before (the clock reads at least `timeout` when it raises), and no later than one more
+  interval (at most `timeout + interval`). No call of `sleep` is longer than `interval`.
+- F18-5: answers `200` with the old SHA, `503` with no body, `ConnectionRefusedError`, then `200`
+  with the new SHA. Expected: it returns after exactly four fetches of the health URL and three
+  calls `sleep(interval)`, with `timeout=600`, `interval=10`; only `sleep` moves the fake clock.
+- F18-6: every answer is `200` with the old SHA; `timeout=600`, `interval=10`. Expected:
+  `ReleaseNotLive` naming the new SHA, with the fake clock between 600 and 610 and at least 60
+  fetches.
+- The command: `python scripts/wait_for_release.py <health_url> <sha> [--timeout 600]
+  [--interval 10]` exits `0` when the SHA answers and `1` after the time limit, with the SHA in
+  its standard error. The test runs it against a closed local port with `--timeout 0
+  --interval 0` and expects exit `1` with the SHA in standard error, within 60 seconds.
