@@ -2,7 +2,7 @@
 # reusable workflow. Every code repository calls it from a `pull_request` workflow, with its own
 # path list and test command; see `.github/workflows/flow.yml` for the backend's call.
 #
-# Four jobs, each one required check on `main`. The job `name` is the check's name; in a caller
+# Four jobs, each one required check on `develop` and `main`. The job `name` is the check's name; in a caller
 # whose job is `flow` the check is shown as `flow / <name>`, so keep both stable.
 #
 #   failing-first  a new test of the test commit (trailer `Agent: test`) passes before the code
@@ -18,13 +18,19 @@
 # A caller in another repository must therefore pin the ref (a tag or a full commit SHA of
 # tripmate-backend, so the checks only change when the caller changes the pin). The backend's own
 # caller passes the pull request's BASE commit, so the checks that judge a pull request are the
-# ones already on `main`: a pull request cannot weaken the check that reviews it. The repository
+# ones already on its base branch (`develop` or `main`): a pull request cannot weaken the check that reviews it. The repository
 # is public, so the default token is enough to read it.
 #
 # A `pull_request` run uses the workflow files of the pull request itself, so a pull request can
 # edit this file or the caller. That is why the risk gate, which makes those edits need
 # `human-approved`, runs from risk-gate-check.yml on `pull_request_target` (a workflow of the base
 # branch) and not from here.
+#
+# A release pull request (base `main`, head `develop` of this repository) is not re-judged: each
+# card in it was judged when it merged into `develop`, and `main..develop` would run past the time
+# limits and demand every surviving mutant again. `failing-first`, `test-lock`, and `mutation` each
+# check the event in an early step and report success without doing the work, so the required
+# names (`flow / <name>`) still report. The risk gate is not skipped (it is risk-gate-check.yml).
 #
 # Not usable from a `pull_request_target` or `push` workflow: the jobs read the pull request's
 # base, head, labels, and description from the `pull_request` event.
@@ -98,12 +104,31 @@ jobs:
             echo "::error::The flow checks run on pull_request events only, not $EVENT_NAME."
             exit 1
           fi
+      - name: Is this a release pull request?
+        id: release
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        # `develop` into `main` holds every card since the last release, and each card was judged
+        # when it merged into `develop`. Re-judging all of them here would run past the job's time
+        # limit and demand every surviving mutant again, so the job reports success at once and
+        # the required check `flow / <name>` still reports. The risk gate is not skipped.
+        run: |
+          if [ "$BASE_REF" = "main" ] && [ "$HEAD_REF" = "develop" ] && [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "A release pull request (develop into main): its cards were judged on develop. Nothing to check here."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ steps.release.outputs.skip != 'true' }}
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ steps.release.outputs.skip != 'true' }}
         with:
           repository: ${{ inputs.flowchecks-repository }}
           ref: ${{ inputs.flowchecks-ref }}
@@ -111,17 +136,19 @@ jobs:
           sparse-checkout: flowchecks
           persist-credentials: false
       - name: Keep the checks' code out of the caller's tree
+        if: ${{ steps.release.outputs.skip != 'true' }}
         run: echo "/.flowchecks-src/" >> .git/info/exclude
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: ${{ steps.release.outputs.skip != 'true' }}
         with:
           version: "0.13.7"
       - name: Set up the caller's Node.js
-        if: ${{ inputs.node-version != '' }}
+        if: ${{ steps.release.outputs.skip != 'true' && (inputs.node-version != '') }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ inputs.node-version }}
       - name: Install the caller's dependencies
-        if: ${{ inputs.setup-command != '' }}
+        if: ${{ steps.release.outputs.skip != 'true' && (inputs.setup-command != '') }}
         env:
           SETUP_COMMAND: ${{ inputs.setup-command }}
         # Runs once here, in the caller's checkout: the backend needs it, because `uv run` in the
@@ -132,7 +159,7 @@ jobs:
       - name: Start PostgreSQL 16 and Redis 7
         # Real services, so a test that errors only because the database is absent does not
         # make this check pass. Same database name and settings as the integration job of ci.yml.
-        if: ${{ inputs.databases }}
+        if: ${{ steps.release.outputs.skip != 'true' && (inputs.databases) }}
         run: |
           docker run -d --name postgres -p 5432:5432 \
             -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=tripmate_test postgres:16
@@ -155,6 +182,7 @@ jobs:
           echo "TEST_DATABASE_URL=postgresql+asyncpg://postgres@127.0.0.1:5432/tripmate_test" >> "$GITHUB_ENV"
           echo "TEST_REDIS_URL=redis://127.0.0.1:6379/0" >> "$GITHUB_ENV"
       - name: Failing first
+        if: ${{ steps.release.outputs.skip != 'true' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -203,12 +231,31 @@ jobs:
             echo "::error::The flow checks run on pull_request events only, not $EVENT_NAME."
             exit 1
           fi
+      - name: Is this a release pull request?
+        id: release
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        # `develop` into `main` holds every card since the last release, and each card was judged
+        # when it merged into `develop`. Re-judging all of them here would run past the job's time
+        # limit and demand every surviving mutant again, so the job reports success at once and
+        # the required check `flow / <name>` still reports. The risk gate is not skipped.
+        run: |
+          if [ "$BASE_REF" = "main" ] && [ "$HEAD_REF" = "develop" ] && [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "A release pull request (develop into main): its cards were judged on develop. Nothing to check here."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ steps.release.outputs.skip != 'true' }}
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ steps.release.outputs.skip != 'true' }}
         with:
           repository: ${{ inputs.flowchecks-repository }}
           ref: ${{ inputs.flowchecks-ref }}
@@ -216,11 +263,14 @@ jobs:
           sparse-checkout: flowchecks
           persist-credentials: false
       - name: Keep the checks' code out of the caller's tree
+        if: ${{ steps.release.outputs.skip != 'true' }}
         run: echo "/.flowchecks-src/" >> .git/info/exclude
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: ${{ steps.release.outputs.skip != 'true' }}
         with:
           version: "0.13.7"
       - name: Test lock
+        if: ${{ steps.release.outputs.skip != 'true' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -244,12 +294,31 @@ jobs:
             echo "::error::The flow checks run on pull_request events only, not $EVENT_NAME."
             exit 1
           fi
+      - name: Is this a release pull request?
+        id: release
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        # `develop` into `main` holds every card since the last release, and each card was judged
+        # when it merged into `develop`. Re-judging all of them here would run past the job's time
+        # limit and demand every surviving mutant again, so the job reports success at once and
+        # the required check `flow / <name>` still reports. The risk gate is not skipped.
+        run: |
+          if [ "$BASE_REF" = "main" ] && [ "$HEAD_REF" = "develop" ] && [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "A release pull request (develop into main): its cards were judged on develop. Nothing to check here."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ steps.release.outputs.skip != 'true' }}
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ steps.release.outputs.skip != 'true' }}
         with:
           repository: ${{ inputs.flowchecks-repository }}
           ref: ${{ inputs.flowchecks-ref }}
@@ -257,16 +326,19 @@ jobs:
           sparse-checkout: flowchecks
           persist-credentials: false
       - name: Keep the checks' code out of the caller's tree
+        if: ${{ steps.release.outputs.skip != 'true' }}
         run: echo "/.flowchecks-src/" >> .git/info/exclude
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: ${{ steps.release.outputs.skip != 'true' }}
         with:
           version: "0.13.7"
       - name: Install the caller's dependencies
-        if: ${{ inputs.setup-command != '' }}
+        if: ${{ steps.release.outputs.skip != 'true' && (inputs.setup-command != '') }}
         env:
           SETUP_COMMAND: ${{ inputs.setup-command }}
         run: bash -c "$SETUP_COMMAND"
       - name: Mutation testing of the changed rule files
+        if: ${{ steps.release.outputs.skip != 'true' }}
         # The description is read as data from the event payload: never put it in a script.
         # It runs in the caller's environment (mutmut is a dev dependency there), with the
         # checks' code as the working directory.

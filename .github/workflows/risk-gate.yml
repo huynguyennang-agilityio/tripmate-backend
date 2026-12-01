@@ -1,4 +1,5 @@
-# The risk gate on every pull request to `main`: the check `gate / risk-gate`, required on `main`.
+# The risk gate on every pull request to `develop` or `main`: the check `gate / risk-gate`, required
+# on both.
 # It is `pull_request_target`, so this file and the reusable workflow it calls are the base
 # branch's, which a pull request cannot edit; risk-gate-check.yml explains why that is safe (the
 # head is only fetched and diffed, never checked out or run).
@@ -9,7 +10,7 @@ name: Risk gate
 
 on:
   pull_request_target:
-    branches: [main]
+    branches: [develop, main]
     types: [opened, synchronize, reopened, edited, labeled, unlabeled]
 
 permissions:
@@ -34,5 +35,5 @@ jobs:
     uses: ./.github/workflows/risk-gate-check.yml
     with:
       rules-file: .github/risk-paths.toml
-      # The checks as they are on `main`.
+      # The checks as they are on the pull request's base branch (`develop` or `main`).
       flowchecks-ref: ${{ github.event.pull_request.base.sha }}

@@ -1,0 +1,159 @@
+# The release flow (EPIC-11 spec, section 2.8; card F18). A pull request titled exactly
+# `Release v<major>.<minor>.<patch>`, from `develop` of this repository into `main`, that the
+# product owner merges with a merge commit. The workflow runs on every push to `main` and acts only
+# when that push is such a merge:
+#   1. `check`  finds the pull request the pushed commit merged (the API call
+#               `commits/<sha>/pulls`) and decides whether this is a release: exactly one merged
+#               pull request into `main`, head branch `develop` of this repository, title matching
+#               the pattern (the title reaches no shell as code, only as data in a variable);
+#   2. `tag`    tags the pushed commit with the version (fails when the tag exists on another
+#               commit; a re-run on the same commit passes);
+#   3. `image`  publishes the image with the version and the SHA as tags, RELEASE_VERSION being
+#               the version (release-image.yml, called as a reusable workflow: a tag pushed with
+#               GITHUB_TOKEN does not start it);
+#   4. `deploy-production` (environment `production`) calls production's Render deploy hook with
+#               the image and waits for the health check to answer with the version. Until
+#               production exists the secret `RENDER_DEPLOY_HOOK_PROD` is empty: the job says so
+#               in its summary and passes.
+# The hook is a secret of the GitHub environment `production`, not of the repository, and the
+# environment allows deployments from `main` only: a branch that adds a workflow in its own pull
+# request can neither run that job nor read the hook. The product owner creates the environment
+# (ops/README.md). A push to `main` that is not a release runs `check` only and stops.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # What `deploy-production` waits on; unset until production exists.
+  PROD_HEALTH_URL: ${{ vars.PROD_HEALTH_URL }}
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.title.outputs.release }}
+      version: ${{ steps.title.outputs.version }}
+    steps:
+      - name: Is this push the merge of a release pull request?
+        id: title
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          merged="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+            --jq '[.[] | select(.merged_at != null and .base.ref == "main")]')"
+          count="$(jq 'length' <<< "$merged")"
+          head_ref="$(jq -r '.[0].head.ref // ""' <<< "$merged")"
+          head_repo="$(jq -r '.[0].head.repo.full_name // ""' <<< "$merged")"
+          title="$(jq -r '.[0].title // ""' <<< "$merged")"
+          if [ "$count" = "1" ] && [ "$head_ref" = "develop" ] \
+            && [ "$head_repo" = "$GITHUB_REPOSITORY" ] \
+            && [[ "$title" =~ ^Release\ v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "version=${title#Release }" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "Not the merge of a release pull request from develop: nothing to do."
+          fi
+
+  tag:
+    name: tag
+    needs: check
+    if: ${{ needs.check.outputs.release == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Tag the merge commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.check.outputs.version }}
+        # The API refuses a tag that exists (422). A re-run of this run finds its own tag on this
+        # commit and passes; a tag on another commit fails.
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/refs" \
+            --field "ref=refs/tags/$VERSION" --field "sha=$GITHUB_SHA" > /dev/null; then
+            echo "Tagged $GITHUB_SHA as $VERSION" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          existing="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" --jq .object.sha 2>/dev/null || true)"
+          if [ "$existing" = "$GITHUB_SHA" ]; then
+            echo "The tag $VERSION already points at $GITHUB_SHA (a re-run): nothing to do." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::The tag $VERSION could not be created on $GITHUB_SHA and does not point at it. Pick the next version."
+            exit 1
+          fi
+
+  image:
+    name: image
+    needs: [check, tag]
+    if: ${{ needs.check.outputs.release == 'true' }}
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/release-image.yml
+    with:
+      version: ${{ needs.check.outputs.version }}
+      sha: ${{ github.sha }}
+
+  deploy-production:
+    name: deploy-production
+    needs: [check, image]
+    if: ${{ needs.check.outputs.release == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    # Holds RENDER_DEPLOY_HOOK_PROD; only `main` may deploy from it.
+    environment: production
+    steps:
+      - name: Is production's deploy hook set?
+        id: hook
+        env:
+          RENDER_DEPLOY_HOOK_PROD: ${{ secrets.RENDER_DEPLOY_HOOK_PROD }}
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK_PROD" ]; then
+            echo "set=false" >> "$GITHUB_OUTPUT"
+            echo "Production does not exist yet (no secret RENDER_DEPLOY_HOOK_PROD in the environment production): nothing was deployed. The image and the tag are published." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "set=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Call production's deploy hook with the image
+        if: ${{ steps.hook.outputs.set == 'true' }}
+        env:
+          RENDER_DEPLOY_HOOK_PROD: ${{ secrets.RENDER_DEPLOY_HOOK_PROD }}
+          VERSION: ${{ needs.check.outputs.version }}
+        # As in ci.yml: the address goes to curl on standard input, never on its command line.
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION"
+          encoded="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$image")"
+          printf 'url = "%s&imgURL=%s"\n' "$RENDER_DEPLOY_HOOK_PROD" "$encoded" \
+            | curl --fail --silent --show-error --request POST --output /dev/null --config -
+          echo "Called production's deploy hook for $image" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ steps.hook.outputs.set == 'true' && env.PROD_HEALTH_URL != '' }}
+        with:
+          persist-credentials: false
+      - name: Wait until production answers with this version
+        if: ${{ steps.hook.outputs.set == 'true' && env.PROD_HEALTH_URL != '' }}
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: >-
+          python3 scripts/wait_for_release.py "$PROD_HEALTH_URL" "$VERSION"
+          --timeout 600 --interval 10
+      - name: Say that the wait was skipped
+        if: ${{ steps.hook.outputs.set == 'true' && env.PROD_HEALTH_URL == '' }}
+        run: |
+          echo "The repository variable PROD_HEALTH_URL is not set, so the health check was not waited for (the deploy was called)." >> "$GITHUB_STEP_SUMMARY"

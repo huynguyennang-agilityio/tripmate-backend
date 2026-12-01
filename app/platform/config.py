@@ -43,6 +43,7 @@ SETTING_NAMES = {
     "APP_ENV": "app_env",
     "DATABASE_POOL_SIZE": "database_pool_size",
     "DATABASE_MAX_OVERFLOW": "database_max_overflow",
+    "CORS_ORIGINS": "cors_origins",
 }
 
 # `APP_ENV=production` makes these four required (EPIC-11 spec, section 2.7); locally and in
@@ -160,6 +161,36 @@ def parse_otlp_headers(value: str) -> dict[str, str]:
     return headers
 
 
+# `scheme://host` with an optional `:port`: no user, path (a trailing `/` is one), query, or `*`.
+# Lower case only, and no default port: a browser sends `Origin` in lower case and leaves the
+# default port out, and Starlette compares the strings exactly, so anything else would start
+# fine and never match.
+_ORIGIN = re.compile(r"[a-z][a-z0-9+.\-]*://(?:[a-z0-9.\-]+|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?")
+_DEFAULT_PORT_SUFFIX = {"http": ":80", "https": ":443"}
+
+
+def _is_origin(entry: str) -> bool:
+    if _ORIGIN.fullmatch(entry) is None:
+        return False
+    scheme = entry.partition("://")[0]
+    suffix = _DEFAULT_PORT_SUFFIX.get(scheme)
+    return suffix is None or not entry.endswith(suffix)
+
+
+def _checked_origins(value: Any) -> tuple[str, ...]:
+    """Origins separated by `,`; spaces around entries and empty entries are ignored."""
+    if not isinstance(value, str):
+        raise ValueError("must be text")
+    origins = tuple(entry.strip() for entry in value.split(",") if entry.strip())
+    # The message is fixed text: it never quotes the entry.
+    if not all(_is_origin(origin) for origin in origins):
+        raise ValueError(
+            "each entry must be a lower-case origin: scheme://host with an optional :port that"
+            " is not the scheme's default"
+        )
+    return origins
+
+
 _PEM_BLOCK = re.compile(r"-----BEGIN PUBLIC KEY-----.*?-----END PUBLIC KEY-----", re.DOTALL)
 
 
@@ -207,6 +238,13 @@ class Settings(BaseModel):
     # The size of each process's connection pool (see DEFAULT_DATABASE_POOL_SIZE).
     database_pool_size: Annotated[int, Field(ge=1)] = DEFAULT_DATABASE_POOL_SIZE
     database_max_overflow: Annotated[int, Field(ge=0)] = DEFAULT_DATABASE_MAX_OVERFLOW
+    # The origins a browser may call the API from (EPIC-11 spec, section 2.11). Empty: none.
+    cors_origins: tuple[str, ...] = ()
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def _origins(cls, value: Any) -> tuple[str, ...]:
+        return _checked_origins(value)
 
     @field_validator("access_token_public_keys", mode="before")
     @classmethod

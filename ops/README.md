@@ -1,10 +1,56 @@
 # Operations until the beta
 
-What the product owner does by hand for production (EPIC-11 spec, sections 2.6 and 2.8,
-ADR-0008). Production is one free Render web service that runs the API, the worker, and the
-scheduler from the backend image (`render.yaml`), Render's free Key Value, and a Supabase
-free project for PostgreSQL. This file holds no secret; every value below is set on Render or
-Supabase, never committed.
+What the product owner does by hand for dev, and later for production (EPIC-11 spec, sections 2.6
+and 2.8, ADR-0008). Dev is the environment `render.yaml` describes: one free Render web service
+that runs the API, the worker, and the scheduler from the backend image, Render's free Key Value,
+and a Supabase free project for PostgreSQL. It follows `develop` (below). Production, created when
+the first release is asked for, has the same setup with its own Supabase project. This file holds
+no secret; every value below is set on Render, Supabase, or GitHub, never committed.
+
+## How dev and production deploy (F18)
+
+- A merge to `develop` that passes CI runs the job `deploy-dev` of `ci.yml`: it publishes
+  `ghcr.io/huynguyennang-agilityio/tripmate-backend:<commit SHA>`, calls dev's Render deploy hook
+  with that image, and waits up to ten minutes for `GET /v1/health` to answer `200` with the SHA
+  as its `version`. When it does not, the job fails and GitHub tells you.
+- A release is a pull request named `Release v<major>.<minor>.<patch>` from `develop` to `main`,
+  merged with a **merge commit** (not squash or rebase, which make `develop` and `main` drift
+  apart). When you merge it, `release.yml` (it runs on the push to `main`) finds that pull request,
+  tags the merge commit, publishes the image with the version and the SHA as tags, and runs
+  `deploy-production`. While `RENDER_DEPLOY_HOOK_PROD` is empty, that job says in its summary that
+  production does not exist yet, and passes. The release pull request's flow checks
+  (`flow / failing-first`, `test-lock`, `mutation`) pass at once without re-judging its cards,
+  which were judged when they merged into `develop`; the risk gate still judges it.
+- After a release, `main` holds the merge commit that `develop` lacks, and "up to date" is required
+  on `main`, so the next release pull request would be behind. Right after each release, open a
+  pull request from `main` into `develop` ("Merge main into develop"), and merge it with a merge
+  commit. It changes nothing in the code (only the merge commit), and it goes through the usual
+  checks.
+- The deploy hooks are secrets of GitHub **environments**, not of the repository, so a branch that
+  adds a workflow in its own pull request cannot read them. `deploy-dev` has `environment: dev`
+  (deployment branches: `develop` only; secret `RENDER_DEPLOY_HOOK_DEV`) and `deploy-production`
+  has `environment: production` (deployment branch: `main` only; secret `RENDER_DEPLOY_HOOK_PROD`,
+  set when production exists). Each secret is the hook's address from the Render service's
+  Settings, Deploy Hook; never write it in a file or in chat, and delete any repository secret of
+  the same name. The variables `DEV_HEALTH_URL` (optional: the default is dev's address) and
+  `PROD_HEALTH_URL` (the production health check; unset skips the wait) are not secret and live in
+  the repository's Settings, Secrets and variables, Actions.
+- Two merges to `develop` close together: deploys never overlap, and a run whose commit is no
+  longer the tip of `develop` deploys nothing (it says so in a notice); the run of the tip deploys.
+- `CORS_ORIGINS` on Render lists the origins a browser may call the API from, separated by commas,
+  with no path and no `*`: for dev `http://localhost:3000`, the Desktop window's origin
+  (`tauri://localhost` on macOS), and the dev Web address; for production its Web address only.
+  A bad entry stops the service at start-up and the log names `CORS_ORIGINS`.
+- GitHub settings only you can change, in this order, **before** creating `develop`:
+  1. In `tripmate-backend`, create the environments `dev` (deployment branches: `develop` only;
+     secret `RENDER_DEPLOY_HOOK_DEV`) and `production` (deployment branches: `main` only; no
+     secret until production exists).
+  2. In `tripmate-contracts`, create `develop` from `main`.
+  3. In `tripmate-backend`, switch the environment `contracts` to allow `develop` only (contract
+     publishing runs on pushes to `develop`).
+  4. Create `develop` from `main` in the code repositories, set it as the default branch, and
+     require the checks of the spec's section 2.9 on `develop` and `main`, with branches kept up
+     to date.
 
 ## Import the alerts into Grafana Cloud (F11-3)
 
@@ -53,15 +99,18 @@ minutes. Each fires at the end of its window (error rate, job age, and outbox ha
    shows in the logs, lower the two settings on Render (for example 2 and 1). In the Supabase
    dashboard (Database > Connection pooling) check the pool size of the project.
 
-## Deploy a release (F11-2, F11-3, F11-6)
+## Deploy by hand an image (F11-2, F11-3, F11-6)
+
+Normally nobody does this: dev deploys itself and a release pull request deploys production (above).
+This is the way to publish and run a tag yourself.
 
 1. Tag the commit on `main` with a tag `v<major>.<minor>.<patch>` (for example `v0.1.0`) and push
    the tag (any other tag does not trigger the workflow). The workflow `Release image` publishes `ghcr.io/huynguyennang-agilityio/tripmate-backend`
    with the tags `v0.1.0` and the commit's SHA. Check the package page lists both (F11-2).
    The first time, make the package public (Package settings > Change visibility), as EPIC-11
    spec section 2.8 decides; Render then pulls it with no registry credentials.
-2. Set the image tag in `render.yaml` to the new tag, merge, and let Render deploy it (or set the
-   tag in the service's settings).
+2. Deploy it on Render: Manual Deploy > Deploy an existing image tag (changing the tag in
+   `render.yaml` only matters to a Blueprint that is created fresh).
 3. The start command (`python -m app.all_in_one --migrate`) runs `alembic upgrade head` and then the three processes. Check
    `GET https://<service>.onrender.com/v1/health` returns `200` and the release tag in `version`
    (F11-3).
@@ -78,8 +127,9 @@ changes data (below).
 
 ## Roll back (F11-5)
 
-Redeploy the previous image: on Render, Manual Deploy > Deploy an existing image tag, or set the
-previous tag in `render.yaml`. The image carries its own release version, so `/v1/health` then
+Dev: merge a revert to `develop`, and the pipeline deploys it. Production: ship the revert in a
+release. To go back at once, redeploy the previous image on Render (Manual Deploy > Deploy an
+existing image tag). The image carries its own release version, so `/v1/health` then
 returns the previous tag. A migration is not undone; roll back only to an image that works with
 the current schema, or restore a dump.
 
