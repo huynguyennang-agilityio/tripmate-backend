@@ -85,7 +85,7 @@ async def login(body: LoginRequest) -> AuthResponse:
     response_model=TokenResponse,
     dependencies=[Depends(public)],
     responses=e.error_responses(
-        (400, e.invalid(e.field("refreshToken", "request.field_missing"))),
+        (400, e.invalid(e.field("refreshToken", "request.field_invalid"))),
         (401, e.example(e.SESSION_ENDED)),
         (403, e.example(e.ORIGIN_REFUSED)),
     ),
