@@ -37,6 +37,14 @@ no secret; every value below is set on Render, Supabase, or GitHub, never commit
   the repository's Settings, Secrets and variables, Actions.
 - Two merges to `develop` close together: deploys never overlap, and a run whose commit is no
   longer the tip of `develop` deploys nothing (it says so in a notice); the run of the tip deploys.
+- **Never redeploy dev from Render with "Manual Deploy > Deploy latest reference", "Save and
+  deploy" or "Save, rebuild, and deploy".** The deploy hook deploys the image it is given, but the
+  service's own image setting (Settings, Image) stays at the tag `render.yaml` started it with
+  (`v0.1.1`). Any deploy started on Render deploys that tag, so dev silently goes back to an old
+  release, and `/v1/health` answers `v0.1.1` instead of the SHA of `develop`. To change a setting
+  on dev, use **Save only**, then re-run the job `deploy-dev` of the last CI run on `develop`
+  (Actions, CI, that run, `deploy-dev`, Re-run job): it deploys the tip of `develop` again with the
+  new setting. "Deploy an existing image tag" with the tag you mean is still safe (sections below).
 - `CORS_ORIGINS` on Render lists the origins a browser may call the API from, separated by commas,
   with no path and no `*`: for dev `http://localhost:3000`, the Desktop window's origin
   (`tauri://localhost` on macOS), and the dev Web address; for production its Web address only.
