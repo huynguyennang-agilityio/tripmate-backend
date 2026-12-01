@@ -55,7 +55,7 @@ def invalid(*fields: dict[str, str]) -> Example:
 
 
 SIGNED_IN_401 = (example(NOT_SIGNED_IN), example(TOKEN_EXPIRED))
-RATE_LIMITED_429 = example(RATE_LIMITED, params={"retryAfterSeconds": 60})
+RATE_LIMITED_429 = example(RATE_LIMITED)
 
 _DESCRIPTIONS = {
     400: "The request is not valid",

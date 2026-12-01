@@ -49,6 +49,7 @@ SignedIn = Annotated[Caller, Depends(signed_in)]
             e.invalid(
                 e.field("email", e.EMAIL_INVALID),
                 e.field("password", e.PASSWORD_TOO_SHORT),
+                e.field("password", e.PASSWORD_TOO_LONG),
                 e.field("password", e.PASSWORD_TOO_COMMON),
                 e.field("displayName", e.DISPLAY_NAME_INVALID),
             ),
@@ -84,6 +85,7 @@ async def login(body: LoginRequest) -> AuthResponse:
     response_model=TokenResponse,
     dependencies=[Depends(public)],
     responses=e.error_responses(
+        (400, e.invalid(e.field("refreshToken", "request.field_missing"))),
         (401, e.example(e.SESSION_ENDED)),
         (403, e.example(e.ORIGIN_REFUSED)),
     ),
@@ -189,7 +191,14 @@ async def request_password_reset(body: PasswordResetRequest) -> PasswordResetAcc
     response_model=None,
     dependencies=[Depends(public)],
     responses=e.error_responses(
-        (400, e.invalid(e.field("password", e.PASSWORD_TOO_LONG))),
+        (
+            400,
+            e.invalid(
+                e.field("password", e.PASSWORD_TOO_SHORT),
+                e.field("password", e.PASSWORD_TOO_LONG),
+                e.field("password", e.PASSWORD_TOO_COMMON),
+            ),
+        ),
         (410, e.example(e.LINK_EXPIRED)),
     ),
 )
@@ -203,7 +212,10 @@ async def confirm_password_reset(body: PasswordResetConfirmRequest) -> None: ...
     status_code=204,
     response_model=None,
     dependencies=[Depends(public)],
-    responses=e.error_responses((410, e.example(e.LINK_EXPIRED))),
+    responses=e.error_responses(
+        (400, e.invalid(e.field("token", "request.field_missing"))),
+        (410, e.example(e.LINK_EXPIRED)),
+    ),
 )
 async def verify_email(body: EmailVerificationRequest) -> None: ...
 
