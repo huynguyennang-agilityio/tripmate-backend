@@ -2221,12 +2221,34 @@ Decided by the product owner on 2026-12-01 (spec 5.1 and the B0 task):
   `POST /v1/auth/login` → `responses["401"]...examples["auth.invalid_credentials"]`.
 - The `400` examples of the operations that validate input carry the
   field codes in `error.fields` (`[{"field": ..., "code": ...}]`).
-- Over the 13 operations above, the examples hold every code of spec 2.5
-  under its status: `400 request.invalid`, `401 auth.invalid_credentials`,
-  `401 auth.session_ended`, `403 auth.origin_refused`,
-  `404 auth.session_not_found`, `409 auth.email_taken`,
-  `410 auth.link_expired`, `422 auth.session_is_current`; and the field
-  codes `auth.email_invalid`, `auth.password_too_short`,
+- Each operation has an example for every code of 2.5 it returns, and
+  its `400 request.invalid` example carries at least the field codes
+  below (`CODES_BY_OPERATION` in `b0_support.py`, each row citing its
+  source). More examples on an operation are allowed.
+
+  | Operation | Codes it returns | Source |
+  |-----------|------------------|--------|
+  | `POST /v1/auth/register` | `400 request.invalid` with `auth.email_invalid`, `auth.password_too_short`, `auth.password_too_long`, `auth.password_too_common`, `profile.display_name_invalid`; `409 auth.email_taken` | spec 2.1, 2.5, 5.1 |
+  | `POST /v1/auth/login` | `400 request.invalid`; `401 auth.invalid_credentials` | spec 2.2, 2.5; api-design 4.1 |
+  | `POST /v1/auth/refresh` | `400 request.invalid`; `401 auth.session_ended`; `403 auth.origin_refused` | spec 2.3, 2.5, 4.2, 5.1; api-design 4.1 |
+  | `DELETE /v1/auth/sessions/{id}` | `404 auth.session_not_found`; `422 auth.session_is_current` | spec 2.3, 2.5, 5.1 |
+  | `PATCH /v1/me` | `400 request.invalid` with `profile.display_name_invalid` | spec 2.4, 2.5, 5.1 |
+  | `POST /v1/auth/password-reset` | `400 request.invalid` | spec 2.6; api-design 4.1 |
+  | `POST /v1/auth/password-reset/confirm` | `400 request.invalid` with `auth.password_too_short`, `auth.password_too_long`, `auth.password_too_common`; `410 auth.link_expired` | spec 2.5, 2.6 |
+  | `POST /v1/auth/email-verification` | `400 request.invalid`; `410 auth.link_expired` | spec 2.5, 4.2; api-design 4.1 |
+
+  `400 request.invalid` with no field code is api-design.md, section
+  4.1: a body that breaks its schema. The documents do not say which
+  operation returns a malformed email on sign-in or on the reset
+  request, the password rules on sign-in, or a `400` for a malformed
+  `{id}`, so the test does not ask for them.
+- Over the 13 operations above, the examples also hold every code of
+  spec 2.5 under its status: `400 request.invalid`,
+  `401 auth.invalid_credentials`, `401 auth.session_ended`,
+  `403 auth.origin_refused`, `404 auth.session_not_found`,
+  `409 auth.email_taken`, `410 auth.link_expired`,
+  `422 auth.session_is_current`; and the field codes
+  `auth.email_invalid`, `auth.password_too_short`,
   `auth.password_too_long`, `auth.password_too_common`,
   `profile.display_name_invalid` in some `400` example.
 - An example whose key is not its `error.code` fails the test.
@@ -2263,6 +2285,6 @@ Decided by the product owner on 2026-12-01 (spec 5.1 and the B0 task):
 | B0-1 (C) | The contract, generated as in F12 | Every endpoint above is there, with `x-stub: true`, a `501`, its success status, its `Idempotency-Key` rule, and its access |
 | B0-1 (A) | Each endpoint, called as above | `501` with `{"error": {"code": "server.not_implemented", "params", "fields", "requestId"}}`; a "Required" one with no key is `400 request.idempotency_key_required` |
 | B0-2 | The contract | Every response of every endpoint above that has content has an example (on the media type, or on its schema after `$ref`, or on an array's items); `check_examples` gives `[]` and `check` exits `0` |
-| B0-2 | The contract | Every code of 2.5 under its status, and every field code in a `400` example, as in "B0: The codes of 2.5 in the contract" |
+| B0-2 | The contract | Each operation lists, keyed by the code, every code of 2.5 it returns, with the field codes in its `400` example; every code of 2.5 and every field code appear; as in "B0: The codes of 2.5 in the contract" |
 | B0-3 | Each `signed_in` endpoint, called with no `Authorization` | `401 auth.not_signed_in` |
 | B0-4 | `tests/requirement-ids.txt`, read with `flowchecks.requirements.load_ids` | It holds `AUTH-01`, `AUTH-02`, `AUTH-03`, `AUTH-06`, `AUTH-07`, and `FR-01` |

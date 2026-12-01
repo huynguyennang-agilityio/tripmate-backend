@@ -208,3 +208,88 @@ def request_body(contract: dict[str, Any], op: dict[str, Any], name: str) -> Any
     if schema is None:
         return None
     return example_value(contract, schema, f"{name} body")
+
+
+# -- The codes of spec 2.5 each operation returns ----------------------------------------------
+
+
+@dataclass(frozen=True)
+class Returns:
+    """An error an operation returns: its status, its code, and for a `400` the field codes."""
+
+    status: str
+    code: str
+    fields: frozenset[str] = frozenset()
+
+
+EMAIL_FIELD = "auth.email_invalid"
+SHORT_FIELD = "auth.password_too_short"
+LONG_FIELD = "auth.password_too_long"
+COMMON_FIELD = "auth.password_too_common"
+DISPLAY_NAME_INVALID = "profile.display_name_invalid"
+PASSWORD_RULES = frozenset({SHORT_FIELD, LONG_FIELD, COMMON_FIELD})
+
+# For each operation, the codes of spec 2.5 it returns, taken only from the documents named in
+# each row's comment. An operation may list more examples than these; the test does not forbid
+# them. Left out because no document says which operation returns them: a malformed email on
+# sign-in or on the reset request (2.2 and 2.6 name no field rule there), the password rules on
+# sign-in, and `400 request.invalid` for a malformed `{id}` of `DELETE /v1/auth/sessions/{id}`
+# (2.5 answers an unknown ID with `404 auth.session_not_found`).
+# "Body" rows: api-design.md, section 4.1, "a body that breaks its schema ... returns
+# `400 request.invalid`", for the operations that spec 2.x and 4.2 say take a body.
+CODES_BY_OPERATION: dict[str, tuple[Returns, ...]] = {
+    "POST /v1/auth/register": (
+        # Spec 2.1 (email, password of 10 to 128 characters not on the common list, display
+        # name) and 2.5 (the field codes of `request.invalid`).
+        Returns(
+            "400",
+            REQUEST_INVALID,
+            frozenset({EMAIL_FIELD, DISPLAY_NAME_INVALID}) | PASSWORD_RULES,
+        ),
+        # Spec 2.5: "Register with an email that has an account"; 5.1 "Register says when an
+        # email is taken".
+        Returns("409", "auth.email_taken"),
+    ),
+    "POST /v1/auth/login": (
+        # Body: spec 2.2 (email, password) and 4.2 (the client kind).
+        Returns("400", REQUEST_INVALID),
+        # Spec 2.2 and 2.5: wrong email or password.
+        Returns("401", "auth.invalid_credentials"),
+    ),
+    "POST /v1/auth/refresh": (
+        # Body: spec 4.2, "Mobile and Desktop send the token in the body".
+        Returns("400", REQUEST_INVALID),
+        # Spec 2.3 and 2.5: a refresh for a session that was ended or revoked; 5.1: also a
+        # token that was never issued.
+        Returns("401", "auth.session_ended"),
+        # Spec 2.5 and 5.1: a Web refresh from another `Origin`.
+        Returns("403", "auth.origin_refused"),
+    ),
+    "DELETE /v1/auth/sessions/{id}": (
+        # Spec 2.5 and 5.1: another user's session or an unknown ID.
+        Returns("404", "auth.session_not_found"),
+        # Spec 2.3, 2.5 and 5.1: the current session.
+        Returns("422", "auth.session_is_current"),
+    ),
+    "PATCH /v1/me": (
+        # Spec 2.4: the display name is edited "with the rules of 2.1"; 2.5 its field code;
+        # 5.1: a body with `email` is `400 request.invalid`.
+        Returns("400", REQUEST_INVALID, frozenset({DISPLAY_NAME_INVALID})),
+    ),
+    "POST /v1/auth/password-reset": (
+        # Body: spec 2.6, the request "asks for the email".
+        Returns("400", REQUEST_INVALID),
+    ),
+    "POST /v1/auth/password-reset/confirm": (
+        # Spec 2.6: "The new password follows the rules of 2.1"; 2.5 the field codes.
+        Returns("400", REQUEST_INVALID, PASSWORD_RULES),
+        # Spec 2.5 and 2.6: a reset link that is unknown, used, or expired.
+        Returns("410", "auth.link_expired"),
+    ),
+    "POST /v1/auth/email-verification": (
+        # Body: spec 4.2, "The link's token, in the body".
+        Returns("400", REQUEST_INVALID),
+        # Spec 2.5: "A password reset or verification link that is unknown, used, or expired".
+        Returns("410", "auth.link_expired"),
+    ),
+}

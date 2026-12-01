@@ -16,6 +16,7 @@ import pytest
 
 from tests.contract.identity.b0_support import (
     CLIENT_KINDS,
+    CODES_BY_OPERATION,
     ENDPOINTS,
     ERROR_REF,
     IDEMPOTENCY_KEY,
@@ -211,14 +212,17 @@ FIELD_CODES_OF_2_5 = {
 def test_AUTH_01_B0_2_every_code_of_2_5_and_every_field_code_is_listed_in_the_contract(
     contract: dict[str, Any],
 ) -> None:
-    # Product owner's decision: an error response carries one named example per code, keyed
-    # by the code; the `400` examples carry the field codes in `fields`. The union over the
-    # accounts operations holds every code of 2.5 and every field code.
+    # Product owner's decision (B0 task): each code of 2.5 is a named example, keyed by the
+    # code, of the error response of every operation that returns it; the field codes are in
+    # `fields` of the `400` examples. Which operation returns which code is CODES_BY_OPERATION.
     assert _missing(contract) == [], (
         f"endpoints of spec 4.2 not in the contract: {_missing(contract)}"
     )
-    listed: set[tuple[str, str]] = set()
-    field_codes: set[str] = set()
+    names = {e.name for e in ENDPOINTS}
+    assert set(CODES_BY_OPERATION) <= names, set(CODES_BY_OPERATION) - names
+
+    # (operation, status, code) -> the field codes of that example
+    found: dict[tuple[str, str, str], set[str]] = {}
     problems = []
     for endpoint in ENDPOINTS:
         op = operation(contract, endpoint)
@@ -238,16 +242,35 @@ def test_AUTH_01_B0_2_every_code_of_2_5_and_every_field_code_is_listed_in_the_co
                         f"{endpoint.name} {status}: example {key!r} has code {error.get('code')!r}"
                     )
                     continue
-                listed.add((key, str(status)))
-                if str(status) == "400":
-                    for field in error.get("fields") or []:
-                        if isinstance(field, dict) and "code" in field:
-                            field_codes.add(str(field["code"]))
+                fields = found.setdefault((endpoint.name, str(status), key), set())
+                for field in error.get("fields") or []:
+                    if isinstance(field, dict) and "code" in field:
+                        fields.add(str(field["code"]))
     assert problems == [], "\n".join(problems)
 
+    for name, returns in CODES_BY_OPERATION.items():
+        for expected in returns:
+            fields = found.get((name, expected.status, expected.code))
+            if fields is None:
+                problems.append(f"{name}: no {expected.status} example keyed {expected.code!r}")
+                continue
+            lacking = sorted(expected.fields - fields)
+            if lacking:
+                problems.append(
+                    f"{name}: {expected.status} {expected.code} example lacks the field codes "
+                    f"{lacking}"
+                )
+
+    listed = {(code, status) for (_, status, code) in found}
     missing = sorted(
         f"{status} {code}" for code, status in CODES_OF_2_5.items() if (code, status) not in listed
     )
-    assert missing == [], f"codes of spec 2.5 with no example keyed by the code: {missing}"
+    if missing:
+        problems.append(f"codes of spec 2.5 with no example keyed by the code: {missing}")
+    field_codes = set().union(
+        *(fields for (_, status, _), fields in found.items() if status == "400")
+    )
     missing_fields = sorted(FIELD_CODES_OF_2_5 - field_codes)
-    assert missing_fields == [], f"field codes of spec 2.5 in no 400 example: {missing_fields}"
+    if missing_fields:
+        problems.append(f"field codes of spec 2.5 in no 400 example: {missing_fields}")
+    assert problems == [], "\n".join(problems)
