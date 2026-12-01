@@ -3,6 +3,8 @@
 # own tests, so they run on `pull_request`. The fourth, the risk gate, is `gate / risk-gate` from
 # `risk-gate.yml` (`pull_request_target`), which a pull request cannot change. All four are
 # required on `develop` and `main`; do not require `flow / risk-gate`, which is skipped here.
+# A release pull request (`develop` into `main`) passes the three here without re-judging its cards
+# (see flow-checks.yml); the risk gate still judges it.
 # `edited` runs the checks again when the description changes (the surviving mutants).
 name: Flow
 

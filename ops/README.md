@@ -13,22 +13,44 @@ no secret; every value below is set on Render, Supabase, or GitHub, never commit
   `ghcr.io/huynguyennang-agilityio/tripmate-backend:<commit SHA>`, calls dev's Render deploy hook
   with that image, and waits up to ten minutes for `GET /v1/health` to answer `200` with the SHA
   as its `version`. When it does not, the job fails and GitHub tells you.
-- A release is a pull request named `Release v<major>.<minor>.<patch>` from `develop` to `main`.
-  When you merge it, `release.yml` tags the merge commit, publishes the image with the version and
-  the SHA as tags, and runs `deploy-production`. While `RENDER_DEPLOY_HOOK_PROD` is not set, that
-  job says in its summary that production does not exist yet, and passes.
-- You set these once, in the repository's Settings, Secrets and variables, Actions (never in a
-  file or in chat): the secrets `RENDER_DEPLOY_HOOK_DEV` and, when production exists,
-  `RENDER_DEPLOY_HOOK_PROD` (each is the hook's address from the Render service's Settings,
-  Deploy Hook). The variables `DEV_HEALTH_URL` (optional: the default is dev's address) and
-  `PROD_HEALTH_URL` (the production health check; unset skips the wait) are not secret.
+- A release is a pull request named `Release v<major>.<minor>.<patch>` from `develop` to `main`,
+  merged with a **merge commit** (not squash or rebase, which make `develop` and `main` drift
+  apart). When you merge it, `release.yml` (it runs on the push to `main`) finds that pull request,
+  tags the merge commit, publishes the image with the version and the SHA as tags, and runs
+  `deploy-production`. While `RENDER_DEPLOY_HOOK_PROD` is empty, that job says in its summary that
+  production does not exist yet, and passes. The release pull request's flow checks
+  (`flow / failing-first`, `test-lock`, `mutation`) pass at once without re-judging its cards,
+  which were judged when they merged into `develop`; the risk gate still judges it.
+- After a release, `main` holds the merge commit that `develop` lacks, and "up to date" is required
+  on `main`, so the next release pull request would be behind. Right after each release, open a
+  pull request from `main` into `develop` ("Merge main into develop"), and merge it with a merge
+  commit. It changes nothing in the code (only the merge commit), and it goes through the usual
+  checks.
+- The deploy hooks are secrets of GitHub **environments**, not of the repository, so a branch that
+  adds a workflow in its own pull request cannot read them. `deploy-dev` has `environment: dev`
+  (deployment branches: `develop` only; secret `RENDER_DEPLOY_HOOK_DEV`) and `deploy-production`
+  has `environment: production` (deployment branch: `main` only; secret `RENDER_DEPLOY_HOOK_PROD`,
+  set when production exists). Each secret is the hook's address from the Render service's
+  Settings, Deploy Hook; never write it in a file or in chat, and delete any repository secret of
+  the same name. The variables `DEV_HEALTH_URL` (optional: the default is dev's address) and
+  `PROD_HEALTH_URL` (the production health check; unset skips the wait) are not secret and live in
+  the repository's Settings, Secrets and variables, Actions.
+- Two merges to `develop` close together: deploys never overlap, and a run whose commit is no
+  longer the tip of `develop` deploys nothing (it says so in a notice); the run of the tip deploys.
 - `CORS_ORIGINS` on Render lists the origins a browser may call the API from, separated by commas,
   with no path and no `*`: for dev `http://localhost:3000`, the Desktop window's origin
   (`tauri://localhost` on macOS), and the dev Web address; for production its Web address only.
   A bad entry stops the service at start-up and the log names `CORS_ORIGINS`.
-- GitHub settings only you can change: `develop` as the default branch with the checks required on
-  `develop` and `main`, and the environment `contracts` allowing `develop` only (contract
-  publishing runs on pushes to `develop`).
+- GitHub settings only you can change, in this order, **before** creating `develop`:
+  1. In `tripmate-backend`, create the environments `dev` (deployment branches: `develop` only;
+     secret `RENDER_DEPLOY_HOOK_DEV`) and `production` (deployment branches: `main` only; no
+     secret until production exists).
+  2. In `tripmate-contracts`, create `develop` from `main`.
+  3. In `tripmate-backend`, switch the environment `contracts` to allow `develop` only (contract
+     publishing runs on pushes to `develop`).
+  4. Create `develop` from `main` in the code repositories, set it as the default branch, and
+     require the checks of the spec's section 2.9 on `develop` and `main`, with branches kept up
+     to date.
 
 ## Import the alerts into Grafana Cloud (F11-3)
 

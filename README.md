@@ -256,9 +256,9 @@ and exact behaviour are in [CLAUDE.md](CLAUDE.md), sections "CI" and "Flow check
 | `flow / mutation` | Rule files have no unexplained surviving mutant |
 | `gate / risk-gate` | A High path changed only with the `human-approved` label (the product owner adds it) |
 
-A push to `main` also runs `.github/workflows/publish-contract.yml` (environment `contracts`):
+A push to `develop` also runs `.github/workflows/publish-contract.yml` (environment `contracts`):
 when `openapi.json` changed, it opens or updates the pull request from `backend/openapi` in
-`tripmate-contracts`. Generate the file by hand with
+`tripmate-contracts` (into its `develop`). Generate the file by hand with
 `uv run python -m app.contract generate openapi.json`.
 
 ## How a card is built
@@ -288,11 +288,13 @@ process exits, the new instance never passes the health check, and Render keeps 
   (the SHA is its release version), calls dev's deploy hook, and waits up to ten minutes until
   `GET /v1/health` answers `200` with that SHA.
 - A release is a pull request named `Release v<major>.<minor>.<patch>` from `develop` to `main`.
-  When it is merged, `.github/workflows/release.yml` tags the merge commit, publishes the image, and
-  runs the production deploy job, which says so and passes while production does not exist.
-- The product owner sets two secrets in GitHub (Settings, Secrets and variables, Actions):
-  `RENDER_DEPLOY_HOOK_DEV` and, once production exists, `RENDER_DEPLOY_HOOK_PROD`. They are never
-  written in a file or in chat.
+  Merged with a merge commit, it makes `.github/workflows/release.yml` (on the push to `main`)
+  tag the merge commit, publish the image, and run the production deploy job, which says so and passes while production does not exist. `main` is
+  then merged back into `develop` (ops/README.md).
+- The product owner sets two secrets in GitHub, each in its own environment (not in the
+  repository, so no branch can read them): `RENDER_DEPLOY_HOOK_DEV` in the environment `dev`
+  (deployments from `develop` only) and, once production exists, `RENDER_DEPLOY_HOOK_PROD` in the
+  environment `production` (from `main` only). They are never written in a file or in chat.
 - `CORS_ORIGINS` lists the origins a browser may call the API from. Dev: `http://localhost:3000`,
   the Desktop window's origin, and the dev Web address. Production: its Web address only.
 

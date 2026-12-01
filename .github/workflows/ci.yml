@@ -5,7 +5,10 @@
 # `deploy-dev` (F18, spec 2.8) runs only on a push to `develop`, after every other job passed: it
 # publishes the image tagged with the commit SHA, calls dev's Render deploy hook, and waits until
 # the health check answers with that SHA. It is not a required check (a pull request never runs
-# it). The secret `RENDER_DEPLOY_HOOK_DEV` is set by the product owner; nothing here prints it.
+# it). The hook is the secret `RENDER_DEPLOY_HOOK_DEV` of the GitHub environment `dev`, which only
+# `develop` may deploy from (not a repository secret, so a branch that adds a workflow in its own
+# pull request cannot read it); the product owner creates the environment. Nothing here prints it.
+# A deploy whose commit is no longer the tip of `develop` is skipped: the later commit deploys.
 name: CI
 
 on:
@@ -475,23 +478,43 @@ jobs:
     permissions:
       contents: read
       packages: write
-    # One deploy at a time, in the order of the merges; a running deploy is never cancelled.
+    # Holds RENDER_DEPLOY_HOOK_DEV; only `develop` may deploy from it.
+    environment: dev
+    # Deploys never overlap. GitHub keeps one waiting job per group, so a third merge replaces a
+    # waiting one; and checks of an older merge can end after a newer one's. The tip check below
+    # makes that harmless: only the tip of `develop` deploys.
     concurrency:
       group: deploy-dev
       cancel-in-progress: false
     steps:
+      - name: Is this commit still the tip of develop?
+        id: tip
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          tip="$(git ls-remote "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" refs/heads/develop | cut -f1)"
+          if [ "$tip" = "$SHA" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::A later commit is on develop: its own run deploys it, so this run deploys nothing."
+          fi
       - name: Is the deploy hook set?
+        if: ${{ steps.tip.outputs.current == 'true' }}
         env:
           RENDER_DEPLOY_HOOK_DEV: ${{ secrets.RENDER_DEPLOY_HOOK_DEV }}
         run: |
           if [ -z "$RENDER_DEPLOY_HOOK_DEV" ]; then
-            echo "::error::The secret RENDER_DEPLOY_HOOK_DEV is not set. Dev exists, so a missing deploy hook is a mistake: the product owner sets it in the repository's Actions secrets."
+            echo "::error::The secret RENDER_DEPLOY_HOOK_DEV is not set. Dev exists, so a missing deploy hook is a mistake: the product owner sets it as a secret of the environment `dev`."
             exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ steps.tip.outputs.current == 'true' }}
         with:
           persist-credentials: false
       - name: Build and push the image
+        if: ${{ steps.tip.outputs.current == 'true' }}
         env:
           ACTOR: ${{ github.actor }}
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -509,6 +532,7 @@ jobs:
           docker push "$image:$COMMIT_SHA"
           echo "Published $image:$COMMIT_SHA" >> "$GITHUB_STEP_SUMMARY"
       - name: Call dev's deploy hook with the image
+        if: ${{ steps.tip.outputs.current == 'true' }}
         env:
           RENDER_DEPLOY_HOOK_DEV: ${{ secrets.RENDER_DEPLOY_HOOK_DEV }}
           COMMIT_SHA: ${{ github.sha }}
@@ -522,6 +546,7 @@ jobs:
             | curl --fail --silent --show-error --request POST --output /dev/null --config -
           echo "Called dev's deploy hook for $image" >> "$GITHUB_STEP_SUMMARY"
       - name: Wait until dev answers with this commit
+        if: ${{ steps.tip.outputs.current == 'true' }}
         env:
           COMMIT_SHA: ${{ github.sha }}
         run: >-

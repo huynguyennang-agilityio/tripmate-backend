@@ -79,17 +79,22 @@ name:
 | `secrets` | gitleaks over the commits of the change and the checked-out files |
 | `image` | `docker build` of the `Dockerfile`, no push, then imports `app.main`, `app.worker`, `app.scheduler`, `app.seed`, and `app.all_in_one` inside the built image |
 | `e2e-smoke` | `docker compose up --build --wait`, then `pytest tests/e2e`; `docker compose logs` when it fails |
-| `deploy-dev` | not a required check; only on a push to `develop`, and `needs` every job above. Builds the image with `RELEASE_VERSION` the full commit SHA and pushes `ghcr.io/<owner>/tripmate-backend:<sha>` (`GITHUB_TOKEN`, `packages: write`), then calls the deploy hook of the secret `RENDER_DEPLOY_HOOK_DEV` with the image (`&imgURL=`; the address goes to curl on standard input, never on a command line; a missing secret fails the job), then `python3 scripts/wait_for_release.py "$DEV_HEALTH_URL" <sha> --timeout 600 --interval 10` (the repository variable `DEV_HEALTH_URL` overrides dev's default address). Concurrency group `deploy-dev`, never cancelled, so deploys run in order |
+| `deploy-dev` | not a required check; only on a push to `develop`, and `needs` every job above. Builds the image with `RELEASE_VERSION` the full commit SHA and pushes `ghcr.io/<owner>/tripmate-backend:<sha>` (`GITHUB_TOKEN`, `packages: write`), then calls the deploy hook of the secret `RENDER_DEPLOY_HOOK_DEV` with the image (the job has `environment: dev`, which holds that secret and allows `develop` only, so a branch cannot read it; it is not a repository secret) (`&imgURL=`; the address goes to curl on standard input, never on a command line; a missing secret fails the job), then `python3 scripts/wait_for_release.py "$DEV_HEALTH_URL" <sha> --timeout 600 --interval 10` (the repository variable `DEV_HEALTH_URL` overrides dev's default address). Concurrency group `deploy-dev`, never cancelled, so deploys never overlap. They are not guaranteed to run in order (GitHub keeps one waiting job per group, and an older merge's checks can end later), so the job first reads the tip of `develop` with `git ls-remote` and deploys nothing, with a notice, when its commit is no longer the tip: the later commit's own run deploys it |
 
-`.github/workflows/release.yml` (F18) runs when a pull request into `main` is closed: only when it
-is merged, its head is `develop` of this repository, and its title is exactly
-`Release v<major>.<minor>.<patch>` does anything run. Job `tag` tags the merge commit with the
-version through the API (it fails when the tag exists); job `image` calls `release-image.yml` as a
-reusable workflow (a tag pushed with `GITHUB_TOKEN` does not start workflows) with the version and
-the merge commit; job `deploy-production` calls the hook of the secret `RENDER_DEPLOY_HOOK_PROD`
-with the image and waits on the repository variable `PROD_HEALTH_URL` (the wait is skipped, with a
-note, when it is unset). With no secret it writes in its summary that production does not exist
-yet, and passes. The product owner sets both deploy hook secrets in GitHub; nothing prints them.
+`.github/workflows/release.yml` (F18) runs on every push to `main` and acts only on the merge of a
+release pull request: job `check` reads the pull requests of the pushed commit
+(`gh api commits/<sha>/pulls`) and goes on only when exactly one merged pull request into `main`
+has head `develop` of this repository and a title exactly `Release v<major>.<minor>.<patch>` (the
+title is only ever data in a shell variable). Job `tag` tags the pushed commit with the version
+through the API (it fails when the tag exists on another commit; a re-run passes); job `image` calls
+`release-image.yml` as a reusable workflow (a tag pushed with `GITHUB_TOKEN` does not start
+workflows) with the version and the commit; job `deploy-production` (`environment: production`,
+which holds the secret `RENDER_DEPLOY_HOOK_PROD` and allows `main` only) calls the hook with the
+image and waits on the repository variable `PROD_HEALTH_URL` (the wait is skipped, with a note,
+when it is unset). With no secret it writes in its summary that production does not exist yet, and
+passes. The product owner creates both environments and sets the secrets; nothing prints them.
+Release pull requests are merged with a merge commit, and `main` is merged back into `develop`
+afterwards (ops/README.md).
 
 `.github/workflows/release-image.yml` runs on every pushed tag of the form `v<major>.<minor>.<patch>` (from `v0.1.0`; EPIC-11 spec,
 sections 2.8 and 3.10; its first step checks the tag with a regular expression) and publishes the image to `ghcr.io/<owner>/tripmate-backend`
@@ -159,7 +164,11 @@ and diffs them; it never runs anything from the head (the header of
 `risk-gate-check.yml` explains why that is safe). The four required checks on
 `develop` and `main` are exactly `flow / failing-first`, `flow / test-lock`,
 `flow / mutation`, and `gate / risk-gate`. `flow / risk-gate` exists but is
-always skipped here; never require it.
+always skipped here; never require it. A release pull request (base `main`, head `develop` of this
+repository) is not re-judged by `failing-first`, `test-lock`, or `mutation`: each card was judged when it
+merged into `develop`, so `flow-checks.yml` detects the event in an early step (`github.base_ref`,
+`github.head_ref`) and the job reports success at once, so the required names still report. The risk
+gate still judges it.
 
 | Check | Fails when |
 |-------|------------|
