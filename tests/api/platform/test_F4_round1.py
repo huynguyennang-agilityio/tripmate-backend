@@ -136,19 +136,57 @@ async def test_F4_r1_other_http_exceptions_are_unexpected_500_server_error(
         assert "www-authenticate" not in response.headers
 
 
+ERROR_SCHEMA = {"$ref": "#/components/schemas/ErrorResponse"}
+
+# api-design.md, 4.1: `code` is `<area>.<reason>` in snake case.
+ERROR_CODE = re.compile(r"^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$")
+
+
 def test_F4_r1_openapi_documents_400_error_response_not_422(set_settings, module_folder) -> None:
+    """Validation errors are documented as `400 ErrorResponse`, never FastAPI's `422`.
+
+    FastAPI's generated `422 HTTPValidationError` must be gone from every operation, and every
+    operation that takes a request body or parameters documents `400` with the platform error
+    schema. A `422` that an operation declares itself (a business rule that refuses the request,
+    api-design.md 4.2, such as `422 auth.session_is_current` of EPIC-01) is allowed when it uses
+    the platform error schema and each of its examples carries an error code of the 4.1 format.
+    """
     set_settings(RATE_LIMIT_PER_MINUTE="0")
     _probe(module_folder)
     schema = build_app().openapi()
 
-    statuses = {
-        status
-        for item in schema["paths"].values()
-        for operation in item.values()
-        for status in operation["responses"]
-    }
-    assert "422" not in statuses and "400" in statuses, statuses
+    operations = [
+        (f"{method.upper()} {path}", operation)
+        for path, item in schema["paths"].items()
+        for method, operation in item.items()
+    ]
+    takes_input = [
+        (name, operation)
+        for name, operation in operations
+        if operation.get("parameters") or operation.get("requestBody")
+    ]
+    assert takes_input, "the probe's POST with a body must be in the contract"
+    for name, operation in takes_input:
+        responses = operation["responses"]
+        assert "400" in responses, (name, sorted(responses))
+        body = responses["400"]["content"]["application/json"]
+        assert body["schema"] == ERROR_SCHEMA, (name, body)
+
+    for name, operation in operations:
+        declared = operation["responses"].get("422")
+        if declared is None:
+            continue
+        body = declared.get("content", {}).get("application/json", {})
+        assert body.get("schema") == ERROR_SCHEMA, (name, declared)
+        examples = [example["value"] for example in body.get("examples", {}).values()]
+        if "example" in body:
+            examples.append(body["example"])
+        assert examples, (name, declared)
+        for example in examples:
+            assert ERROR_CODE.match(example["error"]["code"]), (name, example)
+
     assert "HTTPValidationError" not in schema["components"]["schemas"]
+    assert "ValidationError" not in schema["components"]["schemas"]
     assert "ErrorResponse" in schema["components"]["schemas"]
     dumped = str(schema)
     assert not re.search(r"HTTPValidationError|ValidationError'", dumped), dumped
