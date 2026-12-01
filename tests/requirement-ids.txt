@@ -7,6 +7,12 @@
 # (capital letters, a hyphen, two digits). A line that starts with # is a
 # comment, text after # on a line is a comment, and blank lines are ignored.
 #
-# EPIC-11 has no P0 requirement of prd.md, so no ID is listed yet. The first
-# card of each epic adds that epic's P0 IDs here. This file is a High path
+# EPIC-11 has no P0 requirement of prd.md. The first card of each epic adds that
+# epic's P0 IDs here (B0 added those of EPIC-01). This file is a High path
 # (.github/risk-paths.toml): removing an ID hides a missing test.
+AUTH-01
+AUTH-02
+AUTH-03
+AUTH-06
+AUTH-07
+FR-01
