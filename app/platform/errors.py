@@ -232,15 +232,22 @@ def install_openapi(app: FastAPI) -> None:
             for item in schema.get("paths", {}).values():
                 for operation in item.values():
                     responses = operation.get("responses", {})
-                    if responses.pop("422", None) is not None:
-                        responses["400"] = {
-                            "description": "The request is not valid (api-design.md, 4.1)",
-                            "content": {
-                                "application/json": {
-                                    "schema": {"$ref": "#/components/schemas/ErrorResponse"}
-                                }
+                    # Only FastAPI's own `422`; a route's declared `422` (an error of its own)
+                    # stays, and so does a `400` the route declares.
+                    generated = responses.get("422", {}).get("content", {})
+                    if "HTTPValidationError" in str(generated):
+                        del responses["422"]
+                        responses.setdefault(
+                            "400",
+                            {
+                                "description": "The request is not valid (api-design.md, 4.1)",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {"$ref": "#/components/schemas/ErrorResponse"}
+                                    }
+                                },
                             },
-                        }
+                        )
             app.openapi_schema = schema
         return app.openapi_schema
 
